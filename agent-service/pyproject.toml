@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-service"
+version = "0.1.0"
+description = "Standalone multi-agent code repair microservice"
+requires-python = ">=3.11"
+dependencies = [
+    # API
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "python-dotenv>=1.0.0",
+    # LLM
+    "litellm>=1.50.0",
+    "tenacity>=8.0.0",
+    # Agent orchestration
+    "langgraph>=0.2.0",
+    "langgraph-checkpoint-sqlite>=2.0.0",
+    "langchain-core>=0.3.0",
+    # Code indexing & AST
+    "llama-index-core>=0.11.0",
+    "llama-index-readers-file>=0.2.0",
+    "tree-sitter>=0.23.0",
+    "tree-sitter-python>=0.23.0",
+    "tree-sitter-javascript>=0.23.0",
+    "tree-sitter-typescript>=0.23.0",
+    # Git
+    "gitpython>=3.1.0",
+    # Queue
+    "rq>=1.16.0",
+    "redis>=5.0.0",
+    # HTTP client
+    "httpx>=0.27.0",
+    # Terminal CLI (Hyper Agent)
+    "rich>=13.0.0",
+    "prompt-toolkit>=3.0.0",
+]
+
+[project.optional-dependencies]
+observability = ["langfuse>=2.0.0"]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+hyperagent = "agent_service.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["agent_service"]

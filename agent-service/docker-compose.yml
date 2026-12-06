@@ -1,0 +1,52 @@
+services:
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+
+  api:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      WORKSPACE_BASE_DIR: /workspaces
+      REPO_CACHE_DIR: /repo-cache
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    volumes:
+      - workspaces:/workspaces
+      - repo_cache:/repo-cache
+    depends_on:
+      - redis
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    build: .
+    restart: unless-stopped
+    command: python -m agent_service.worker
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      WORKSPACE_BASE_DIR: /workspaces
+      REPO_CACHE_DIR: /repo-cache
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    volumes:
+      - workspaces:/workspaces
+      - repo_cache:/repo-cache
+    depends_on:
+      - redis
+
+volumes:
+  redis_data:
+  workspaces:
+  repo_cache:

@@ -1,0 +1,29 @@
+# Secrets & local env
+.env
+*.db
+*.sqlite*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.deepeval/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+
+# Runtime workspaces, cache & snapshots
+workspaces/
+repo-cache/
+*.snap
+
+# Local scratch & testing folders
+testing-app/
+agent-service/testing-app/
+unslop/
