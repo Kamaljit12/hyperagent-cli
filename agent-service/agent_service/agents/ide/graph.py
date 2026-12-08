@@ -255,7 +255,7 @@ def node_agent_llm(state: dict) -> dict:
         sys_content = _build_system_prompt(state.get("workspace_path", ""))
         messages.insert(0, {"role": "system", "content": sys_content})
 
-    role = "ARCHITECT" if mode == "ask" else "CODER"
+    role = "ARCHITECT" if mode in ("ask", "plan") else "CODER"
     tools = tools_for_mode(mode)
     session_id = state.get("session_id", "")
     _emit(session_id, {"type": "llm_start", "role": role})
@@ -474,7 +474,7 @@ def _estimate_context_limit(llm_profile: str, mode: IDEMode = "agent") -> int:
     try:
         import litellm
         prof = get_or_fallback(llm_profile)
-        role = "ARCHITECT" if mode == "ask" else "CODER"
+        role = "ARCHITECT" if mode in ("ask", "plan") else "CODER"
         if prof and role in prof.roles:
             cfg = prof.roles[role]
             info = litellm.get_model_info(cfg.litellm_model())
@@ -620,9 +620,12 @@ def resume_ide_approval(
     decision: str,
     feedback: str = "",
     on_event: Optional[Callable[[dict], None]] = None,
+    approval_policy: Optional[ApprovalPolicy] = None,
 ) -> dict:
     """Resume an interrupted IDE turn after user approves or rejects pending tool calls."""
     config = {"configurable": {"thread_id": f"ide-{session_id}"}}
+    if approval_policy is not None:
+        _ide_graph.update_state(config, {"approval_policy": approval_policy})
     _cancel_flags[session_id] = threading.Event()
     if on_event:
         _event_hooks[session_id] = on_event

@@ -241,7 +241,7 @@ class TerminalRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     prompt: str
-    mode: Literal["ask", "edit", "agent"] = "agent"
+    mode: Literal["ask", "plan", "edit", "agent"] = "agent"
     approval_policy: Literal["safe", "auto_edit", "full_auto"] = "safe"
     llm_profile: Optional[str] = None
     mentions: list[str] = []

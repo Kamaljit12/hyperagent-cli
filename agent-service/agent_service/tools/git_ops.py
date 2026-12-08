@@ -124,3 +124,39 @@ def diff_summary(repo_path: str | Path) -> str:
         return stat
     except git.GitCommandError:
         return repo.git.diff("--stat")
+
+
+def git_status_summary(repo_path: str | Path) -> dict:
+    """Return branch, modified/staged files, and untracked files."""
+    repo = _repo(repo_path)
+    try:
+        branch = repo.active_branch.name
+    except Exception:
+        branch = "HEAD (detached)"
+    staged = [d.a_path for d in repo.index.diff("HEAD")] if repo.head.is_valid() else []
+    modified = [d.a_path for d in repo.index.diff(None)]
+    untracked = [f for f in repo.untracked_files if not f.endswith(".snap")]
+    return {
+        "branch": branch,
+        "staged": staged[:100],
+        "modified": modified[:100],
+        "untracked": untracked[:100],
+        "clean": not (staged or modified or untracked),
+    }
+
+
+def git_log_summary(repo_path: str | Path, limit: int = 10) -> list[dict]:
+    """Return recent git commits (sha, author, message, date)."""
+    repo = _repo(repo_path)
+    cap = max(1, min(int(limit or 10), 30))
+    if not repo.head.is_valid():
+        return []
+    commits = []
+    for c in repo.iter_commits(max_count=cap):
+        commits.append({
+            "sha": c.hexsha[:8],
+            "author": str(c.author.name or ""),
+            "date": c.committed_datetime.strftime("%Y-%m-%d %H:%M"),
+            "message": str(c.message or "").strip().splitlines()[0][:120],
+        })
+    return commits

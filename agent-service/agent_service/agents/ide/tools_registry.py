@@ -2,6 +2,7 @@
 Tool schemas, approval policy checks, and safe execution for the interactive IDE agent.
 """
 
+import fnmatch
 import html
 import ipaddress
 import json
@@ -19,33 +20,44 @@ from ...tools import (
     delete_file,
     file_summary,
     get_diff,
+    git_log_summary,
+    git_status_summary,
     list_files,
     read_lines,
+    replace_lines,
     run_command,
     safe_repo_path,
     search,
     search_replace,
+    search_symbol,
     start_background_command,
     stop_background_command,
+    verify_project,
 )
 
 log = logging.getLogger(__name__)
 
-IDEMode = Literal["ask", "edit", "agent"]
+IDEMode = Literal["ask", "plan", "edit", "agent"]
 ApprovalPolicy = Literal["safe", "auto_edit", "full_auto"]
 
 READ_ONLY_TOOLS = {
     "list_files",
+    "find_files",
     "search_code",
+    "search_symbol",
     "read_file_lines",
+    "read_files",
     "get_file_symbols",
+    "get_repo_outline",
+    "git_status",
+    "git_log",
     "git_diff",
     "web_search",
     "web_fetch",
     "update_steps",
 }
-WRITE_TOOLS = {"search_replace", "create_file", "create_dir", "move_file", "delete_file"}
-EXEC_TOOLS = {"run_command", "stop_background_command"}
+WRITE_TOOLS = {"search_replace", "replace_lines", "create_file", "create_dir", "move_file", "delete_file"}
+EXEC_TOOLS = {"run_command", "stop_background_command", "verify_project"}
 
 IDE_TOOL_SCHEMAS: list[dict] = [
     {
@@ -65,12 +77,28 @@ IDE_TOOL_SCHEMAS: list[dict] = [
     {
         "type": "function",
         "function": {
+            "name": "find_files",
+            "description": "Find files matching a glob pattern (e.g. '*.py', '*auth*', 'src/**/*.tsx').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Glob or substring pattern."},
+                    "sub_path": {"type": "string", "description": "Optional relative subdirectory."},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "search_code",
-            "description": "Search repository files using ripgrep.",
+            "description": "Search repository files using ripgrep (supports optional sub_path scoping).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "Regex or literal search pattern."},
+                    "sub_path": {"type": "string", "description": "Optional relative subdirectory to search inside."},
                     "glob": {"type": "string", "description": "Optional glob filter (e.g. '*.py')."},
                     "fixed_strings": {"type": "boolean", "default": False},
                 },
@@ -88,9 +116,29 @@ IDE_TOOL_SCHEMAS: list[dict] = [
                 "properties": {
                     "file_path": {"type": "string"},
                     "start_line": {"type": "integer", "default": 1},
-                    "end_line": {"type": "integer", "default": 200},
+                    "end_line": {"type": "integer", "default": 400},
                 },
                 "required": ["file_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_files",
+            "description": "Read multiple workspace files in a single call (max 8 files) to avoid extra turns.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "List of file paths to read.",
+                    },
+                    "start_line": {"type": "integer", "default": 1},
+                    "end_line": {"type": "integer", "default": 400},
+                },
+                "required": ["file_paths"],
             },
         },
     },
@@ -105,6 +153,39 @@ IDE_TOOL_SCHEMAS: list[dict] = [
                     "file_path": {"type": "string"},
                 },
                 "required": ["file_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_repo_outline",
+            "description": "Get an AST outline of top-level functions and classes across source files in the repo.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sub_path": {"type": "string", "description": "Optional relative subdirectory."},
+                    "max_files": {"type": "integer", "default": 25},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_status",
+            "description": "Inspect current git branch, staged/modified files, and untracked files.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_log",
+            "description": "Inspect recent git commit messages and SHAs.",
+            "parameters": {
+                "type": "object",
+                "properties": {"limit": {"type": "integer", "default": 10}},
             },
         },
     },
@@ -150,16 +231,62 @@ IDE_TOOL_SCHEMAS: list[dict] = [
     {
         "type": "function",
         "function": {
+            "name": "search_symbol",
+            "description": "Find function, class, interface, or type definitions by symbol name.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string", "description": "Symbol name to locate."},
+                    "language": {"type": "string", "description": "Optional language: python, typescript, javascript."},
+                },
+                "required": ["symbol"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "search_replace",
-            "description": "Replace a unique text block in an existing file. Validates syntax before writing.",
+            "description": (
+                "Replace unique text block(s) in an existing file. Pass either (old_text, new_text) "
+                "or edits=[{old_text, new_text}, ...] for multiple changes in one call. Validates syntax before writing."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string"},
                     "old_text": {"type": "string"},
                     "new_text": {"type": "string"},
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_text": {"type": "string"},
+                                "new_text": {"type": "string"},
+                            },
+                            "required": ["old_text", "new_text"],
+                        },
+                    },
                 },
-                "required": ["file_path", "old_text", "new_text"],
+                "required": ["file_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "replace_lines",
+            "description": "Replace a line range [start_line, end_line] (1-indexed, inclusive) in a file. Validates syntax.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
+                    "new_content": {"type": "string"},
+                },
+                "required": ["file_path", "start_line", "end_line", "new_content"],
             },
         },
     },
@@ -218,6 +345,26 @@ IDE_TOOL_SCHEMAS: list[dict] = [
                     "file_path": {"type": "string"},
                 },
                 "required": ["file_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_project",
+            "description": (
+                "Auto-detect and run project lint, typecheck, and test commands "
+                "(pytest, ruff, npm test, tsc, or project.verifier.json) and return structured pass/fail output."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "commands": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional explicit commands to run instead of auto-detection.",
+                    },
+                },
             },
         },
     },
@@ -294,7 +441,7 @@ IDE_TOOL_SCHEMAS: list[dict] = [
 
 def tools_for_mode(mode: IDEMode) -> list[dict]:
     """Return tool schemas allowed in the requested IDE mode."""
-    if mode == "ask":
+    if mode in ("ask", "plan"):
         return [t for t in IDE_TOOL_SCHEMAS if t["function"]["name"] in READ_ONLY_TOOLS]
     if mode == "edit":
         allowed = READ_ONLY_TOOLS | WRITE_TOOLS
@@ -319,10 +466,16 @@ def _resolve_target_path(workspace_path: str, raw_path: str, allow_outside: bool
 def is_outside_workspace(workspace_path: str, tool_name: str, args: dict) -> str | None:
     """Return the first resolved path outside workspace_path across tool path args, else None."""
     root = Path(workspace_path).resolve()
+    candidates: list[str] = []
     for key in ("file_path", "sub_path", "dir_path", "source_path", "dest_path"):
         raw = args.get(key)
-        if not raw or not isinstance(raw, str):
-            continue
+        if raw and isinstance(raw, str):
+            candidates.append(raw)
+    raw_list = args.get("file_paths")
+    if isinstance(raw_list, list):
+        candidates.extend(x for x in raw_list if isinstance(x, str) and x)
+
+    for raw in candidates:
         p = Path(raw).expanduser()
         resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
         if not p.is_absolute() and not resolved.exists():
@@ -487,39 +640,147 @@ def execute_ide_tool(
             )
             return json.dumps({"entries": entries[:200]}), changed_files
 
-        if tool_name == "search_code":
-            hits = search(
+        if tool_name == "find_files":
+            pat = str(args["pattern"]).strip()
+            sub = str(args.get("sub_path", ""))
+            entries = list_files(
                 workspace_path,
+                sub_path=sub,
+                max_depth=8,
+                max_results=500,
+                allow_outside=allow_external_paths,
+            )
+            matched = []
+            for e in entries:
+                if e.get("type") != "file":
+                    continue
+                rel = e["path"]
+                name = rel.rsplit("/", 1)[-1]
+                if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(name, pat) or (pat.lower() in rel.lower()):
+                    matched.append(rel)
+                    if len(matched) >= 100:
+                        break
+            return json.dumps({"files": matched, "count": len(matched)}), changed_files
+
+        if tool_name == "search_code":
+            sub = str(args.get("sub_path", ""))
+            search_root = (
+                _resolve_target_path(workspace_path, sub, allow_external_paths)
+                if sub
+                else Path(workspace_path).resolve()
+            )
+            hits = search(
+                search_root,
                 args["pattern"],
                 glob=args.get("glob"),
                 fixed_strings=bool(args.get("fixed_strings", False)),
-                max_results=50,
+                context_lines=1,
+                max_results=40,
             )
-            return json.dumps({"hits": hits[:50]}), changed_files
+            ws_root = Path(workspace_path).resolve()
+            compact_hits = []
+            for h in hits[:40]:
+                fp = Path(h["file"])
+                try:
+                    rel = fp.resolve().relative_to(ws_root).as_posix()
+                except Exception:
+                    rel = h["file"]
+                compact_hits.append({
+                    "file": rel,
+                    "line": h["line_number"],
+                    "text": h["text"][:220],
+                })
+            return json.dumps({"hits": compact_hits, "count": len(compact_hits)}), changed_files
 
         if tool_name == "read_file_lines":
             fp = _resolve_target_path(workspace_path, args["file_path"], allow_external_paths)
             if not fp.exists():
                 raise FileNotFoundError(f"File not found: {args['file_path']}")
             start = max(1, int(args.get("start_line", 1)))
-            end = min(int(args.get("end_line", 200)), start + 300)
+            end = min(int(args.get("end_line", 400)), start + 600)
             all_lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
             total_lines = len(all_lines)
             slice_lines = all_lines[start - 1 : end]
             content = "\n".join(slice_lines)
-            return json.dumps({
+            payload = {
                 "file": args["file_path"],
                 "start_line": start,
                 "end_line": min(end, total_lines),
                 "total_lines": total_lines,
                 "truncated": total_lines > end,
                 "content": content,
-            }), changed_files
+            }
+            if total_lines > end:
+                payload["next_hint"] = (
+                    f"Truncated at line {end} of {total_lines}. "
+                    f"Call read_file_lines(file_path='{args['file_path']}', start_line={end + 1}, end_line={min(total_lines, end + 400)}) to read the rest."
+                )
+            return json.dumps(payload), changed_files
+
+        if tool_name == "read_files":
+            paths = args.get("file_paths") or []
+            if not isinstance(paths, list) or not paths:
+                raise ValueError("file_paths must be a non-empty list of file paths")
+            start = max(1, int(args.get("start_line", 1)))
+            end = min(int(args.get("end_line", 400)), start + 600)
+            results: list[dict] = []
+            for rel in paths[:8]:
+                try:
+                    fp = _resolve_target_path(workspace_path, str(rel), allow_external_paths)
+                    if not fp.is_file():
+                        results.append({"file": str(rel), "error": f"File not found: {rel}"})
+                        continue
+                    all_lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    total_lines = len(all_lines)
+                    item = {
+                        "file": str(rel),
+                        "start_line": start,
+                        "end_line": min(end, total_lines),
+                        "total_lines": total_lines,
+                        "truncated": total_lines > end,
+                        "content": "\n".join(all_lines[start - 1 : end]),
+                    }
+                    if total_lines > end:
+                        item["next_hint"] = f"Truncated at line {end} of {total_lines}."
+                    results.append(item)
+                except Exception as exc:
+                    results.append({"file": str(rel), "error": str(exc)})
+            return json.dumps({"files": results}), changed_files
 
         if tool_name == "get_file_symbols":
             fp = _resolve_target_path(workspace_path, args["file_path"], allow_external_paths)
             summary = file_summary(fp)
             return json.dumps({"summary": summary}), changed_files
+
+        if tool_name == "get_repo_outline":
+            sub = str(args.get("sub_path", ""))
+            max_files = max(1, min(int(args.get("max_files", 25)), 50))
+            entries = list_files(workspace_path, sub_path=sub, max_depth=5, max_results=300)
+            ws_root = Path(workspace_path).resolve()
+            outlines: list[str] = []
+            for e in entries:
+                if e.get("type") != "file":
+                    continue
+                if not e["path"].endswith((".py", ".ts", ".tsx", ".js", ".jsx")):
+                    continue
+                fp = ws_root / e["path"]
+                outlines.append(file_summary(fp))
+                if len(outlines) >= max_files:
+                    break
+            return json.dumps({"outline": "\n".join(outlines)}), changed_files
+
+        if tool_name == "git_status":
+            try:
+                return json.dumps(git_status_summary(workspace_path)), changed_files
+            except Exception:
+                return json.dumps({"error": "Workspace is not a git repository"}), changed_files
+
+        if tool_name == "git_log":
+            try:
+                commits = git_log_summary(workspace_path, limit=int(args.get("limit", 10)))
+                return json.dumps({"commits": commits}), changed_files
+            except Exception:
+                return json.dumps({"commits": [], "note": "Workspace is not a git repository"}), changed_files
 
         if tool_name == "git_diff":
             try:
@@ -532,16 +793,39 @@ def execute_ide_tool(
             steps = args.get("steps", [])
             return json.dumps({"ok": True, "count": len(steps)}), changed_files
 
+        if tool_name == "search_symbol":
+            hits = search_symbol(
+                workspace_path,
+                args["symbol"],
+                language=str(args.get("language", "")),
+            )
+            return json.dumps({"hits": hits[:30]}), changed_files
+
         if tool_name == "search_replace":
+            edits = args.get("edits")
             res = search_replace(
                 workspace_path,
                 args["file_path"],
-                args["old_text"],
-                args["new_text"],
+                args.get("old_text", ""),
+                args.get("new_text", ""),
+                edits=edits,
                 allow_outside=allow_external_paths,
             )
             changed_files.append(args["file_path"])
             return json.dumps({"ok": True, **res}), changed_files
+
+        if tool_name == "replace_lines":
+            fp = _resolve_target_path(workspace_path, args["file_path"], allow_external_paths)
+            if not fp.is_file():
+                raise FileNotFoundError(f"File not found: {args['file_path']}")
+            new_src = replace_lines(
+                fp,
+                int(args["start_line"]),
+                int(args["end_line"]),
+                str(args["new_content"]),
+            )
+            changed_files.append(args["file_path"])
+            return json.dumps({"ok": True, "file": args["file_path"], "bytes_written": len(new_src)}), changed_files
 
         if tool_name == "create_file":
             fp = _resolve_target_path(workspace_path, args["file_path"], allow_external_paths)
@@ -572,6 +856,34 @@ def execute_ide_tool(
             delete_file(fp)
             changed_files.append(args["file_path"])
             return json.dumps({"ok": True, "deleted": args["file_path"]}), changed_files
+
+        if tool_name == "verify_project":
+            from ...config import settings
+
+            cmds = args.get("commands")
+            if settings.sandbox_mode == "docker" and session_id:
+                from ...sandbox import exec_command
+                from ...tools import auto_detect_verifier_commands
+
+                run_cmds = cmds or auto_detect_verifier_commands(workspace_path)
+                results_out = []
+                all_passed = True
+                for cmd in run_cmds:
+                    r = exec_command(session_id, cmd)
+                    ok = r.exit_code == 0
+                    results_out.append({
+                        "command": cmd,
+                        "exit_code": r.exit_code,
+                        "passed": ok,
+                        "output_tail": ((r.stdout or "") + "\n" + (r.stderr or "")).strip()[-2500:],
+                    })
+                    if not ok:
+                        all_passed = False
+                        break
+                return json.dumps({"passed": all_passed, "skipped": not run_cmds, "results": results_out}), changed_files
+
+            res = verify_project(workspace_path, commands=cmds)
+            return json.dumps(res), changed_files
 
         if tool_name == "run_command":
             from ...config import settings

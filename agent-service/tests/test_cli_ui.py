@@ -1,0 +1,347 @@
+import asyncio
+import sys
+import types
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import git
+import pytest
+
+
+def _ensure_stubs():
+    if "rq" not in sys.modules:
+        rq_mod = types.ModuleType("rq")
+        rq_mod.Queue = MagicMock
+        sys.modules["rq"] = rq_mod
+
+
+_ensure_stubs()
+
+from agent_service import cli
+from agent_service.agents.adk import runner as adk_runner
+from agent_service.agents.ide import run_ide_turn
+from agent_service.llm.budget import RunBudget
+from agent_service.llm.profile_store import BudgetConfig, LLMProfile, RoleConfig
+from agent_service.llm.router import LLMResponse, LLMRouter
+
+
+def test_preview_tool_diff_for_create_file_new_and_overwrite(tmp_path: Path):
+    # New file preview
+    diff_new = cli._preview_tool_diff(
+        str(tmp_path),
+        "create_file",
+        {"file_path": "index.html", "content": "<h1>Hi</h1>\n<p>Body</p>\n"},
+    )
+    assert "+++ b/index.html" in diff_new
+    assert "+<h1>Hi</h1>" in diff_new
+    added, removed = cli._diff_stats(diff_new)
+    assert added == 2
+    assert removed == 0
+
+    # Overwriting existing file shows real unified diff
+    (tmp_path / "index.html").write_text("<h1>Hi</h1>\n<p>Old</p>\n", encoding="utf-8")
+    diff_upd = cli._preview_tool_diff(
+        str(tmp_path),
+        "create_file",
+        {"file_path": "index.html", "content": "<h1>Hi</h1>\n<p>New</p>\n"},
+    )
+    assert "-<p>Old</p>" in diff_upd
+    assert "+<p>New</p>" in diff_upd
+    added2, removed2 = cli._diff_stats(diff_upd)
+    assert added2 == 1
+    assert removed2 == 1
+
+
+def test_render_approval_card_truncates_and_expands(tmp_path: Path, capsys):
+    big_content = "\n".join(f"line {i}" for i in range(1, 50))
+    tc = {
+        "id": "tc1",
+        "name": "create_file",
+        "arguments": {"file_path": "big.txt", "content": big_content},
+    }
+    truncated = cli._render_approval_card(str(tmp_path), tc, full=False)
+    assert truncated is True
+
+    not_truncated = cli._render_approval_card(str(tmp_path), tc, full=True)
+    assert not_truncated is False
+
+
+def test_collect_workspace_file_diffs_git_and_snapshot_fallback(tmp_path: Path):
+    # 1. Non-git folder uses .snap backup
+    non_git = tmp_path / "plain"
+    non_git.mkdir()
+    (non_git / "a.py").write_text("x = 2\n", encoding="utf-8")
+    (non_git / "a.py.snap").write_text("x = 1\n", encoding="utf-8")
+    items = cli._collect_workspace_file_diffs(str(non_git))
+    assert len(items) == 1
+    assert items[0]["file"] == "a.py"
+    assert items[0]["added"] == 1
+    assert items[0]["removed"] == 1
+
+    # 2. Git repo includes both modified tracked and new untracked files
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = git.Repo.init(repo_dir)
+    (repo_dir / "tracked.py").write_text("v = 1\n", encoding="utf-8")
+    with repo.config_writer() as w:
+        w.set_value("user", "name", "Test")
+        w.set_value("user", "email", "t@example.com")
+    repo.git.add("-A")
+    repo.index.commit("init")
+
+    (repo_dir / "tracked.py").write_text("v = 2\n", encoding="utf-8")
+    (repo_dir / "brand_new.html").write_text("<div>ok</div>\n", encoding="utf-8")
+    git_items = cli._collect_workspace_file_diffs(str(repo_dir))
+    by_name = {i["file"]: i for i in git_items}
+    assert "tracked.py" in by_name
+    assert by_name["tracked.py"]["added"] == 1 and by_name["tracked.py"]["removed"] == 1
+    assert "brand_new.html" in by_name
+    assert by_name["brand_new.html"]["status"] == "created"
+    assert by_name["brand_new.html"]["added"] == 1
+
+
+def test_handle_approval_allow_session_auto_approves_remaining_files(tmp_path: Path):
+    db_file = tmp_path / "adk_allow_sess.db"
+    calls = [
+        LLMResponse(
+            content="",
+            tool_calls=[{
+                "id": "tc_html",
+                "type": "function",
+                "function": {"name": "create_file", "arguments": '{"file_path": "index.html", "content": "<h1>Hi</h1>\\n"}'},
+            }],
+            model_used="openai/gpt-4.1",
+            prompt_tokens=10,
+            completion_tokens=10,
+            cost_usd=0.0,
+            latency_ms=5,
+        ),
+        LLMResponse(
+            content="",
+            tool_calls=[{
+                "id": "tc_css",
+                "type": "function",
+                "function": {"name": "create_file", "arguments": '{"file_path": "style.css", "content": "body { margin: 0; }\\n"}'},
+            }],
+            model_used="openai/gpt-4.1",
+            prompt_tokens=10,
+            completion_tokens=10,
+            cost_usd=0.0,
+            latency_ms=5,
+        ),
+        LLMResponse(
+            content="Created index.html and style.css.",
+            tool_calls=[],
+            model_used="openai/gpt-4.1",
+            prompt_tokens=15,
+            completion_tokens=8,
+            cost_usd=0.0,
+            latency_ms=5,
+        ),
+    ]
+
+    with (
+        patch.object(adk_runner, "_adk_db_url", return_value=f"sqlite+aiosqlite:///{db_file.as_posix()}"),
+        patch("agent_service.agents.ide.graph._resolve_budget", return_value=RunBudget(max_tokens=10000, max_usd=1.0, max_wallclock_seconds=60, max_retries=2)),
+        patch("agent_service.agents.ide.graph._router.complete_with_tools", AsyncMock(side_effect=calls)),
+        patch("builtins.input", side_effect=["a"]),
+    ):
+        display = cli._StreamDisplay()
+        turn = run_ide_turn(
+            "cli-allow-sess",
+            str(tmp_path),
+            "Create index.html and style.css",
+            approval_policy="safe",
+            engine="adk",
+            on_event=display.on_event,
+        )
+        assert turn["status"] == "approval_required"
+        final_res, new_policy = cli._handle_approval(
+            "cli-allow-sess",
+            str(tmp_path),
+            turn,
+            display,
+            policy="safe",
+            engine="adk",
+        )
+
+    assert new_policy == "auto_edit"
+    assert final_res["status"] == "completed"
+    assert (tmp_path / "index.html").exists()
+    assert (tmp_path / "style.css").exists()
+
+
+def test_router_retries_transient_503_and_formats_cli_error():
+    profile = LLMProfile(
+        profile="default",
+        roles={"CODER": RoleConfig(provider="gemini", model="gemini-2.5-flash", api_key="k")},
+        budget=BudgetConfig(),
+    )
+    ok_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="recovered!", tool_calls=[]))],
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+    )
+
+    attempts = {"count": 0}
+
+    async def flaky_acompletion(**kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError('503 {"error": {"code": 503, "status": "UNAVAILABLE"}}')
+        return ok_resp
+
+    router = LLMRouter()
+    budget = RunBudget(max_tokens=1000, max_usd=1.0, max_wallclock_seconds=60, max_retries=1)
+
+    with (
+        patch("agent_service.llm.router.get_or_fallback", return_value=profile),
+        patch("agent_service.llm.router.litellm.acompletion", side_effect=flaky_acompletion),
+        patch("agent_service.llm.router.asyncio.sleep", AsyncMock()),
+    ):
+        resp = asyncio.run(
+            router.complete_with_tools(
+                role="CODER",
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[],
+                budget=budget,
+            )
+        )
+
+    assert attempts["count"] == 2
+    assert resp.content == "recovered!"
+    assert "503 high demand" in cli._format_cli_error('ServiceUnavailableError: 503 {"status": "UNAVAILABLE"}').lower()
+
+
+def test_adk_subagents_have_no_transfer_targets(tmp_path: Path):
+    from google.adk.flows.llm_flows import agent_transfer
+    from agent_service.agents.adk.agents import build_root_agent
+
+    root = build_root_agent(mode="agent", profile_name="default", workspace_path=str(tmp_path), session_id="s-notransfer")
+    assert agent_transfer._get_transfer_targets(root) == []
+    for sa in root.sub_agents:
+        assert agent_transfer._get_transfer_targets(sa) == []
+
+
+def test_handle_approval_renders_key_hints_and_handles_feedback_prompt(tmp_path: Path, capsys):
+    db_file = tmp_path / "adk_fb.db"
+    calls = [
+        LLMResponse(
+            content="",
+            tool_calls=[{
+                "id": "tc_1",
+                "type": "function",
+                "function": {"name": "create_file", "arguments": '{"file_path": "a.txt", "content": "hi\\n"}'},
+            }],
+            model_used="openai/gpt-4.1",
+            prompt_tokens=10,
+            completion_tokens=5,
+            cost_usd=0.0,
+            latency_ms=2,
+        ),
+        LLMResponse(
+            content="Got feedback, skipped a.txt.",
+            tool_calls=[],
+            model_used="openai/gpt-4.1",
+            prompt_tokens=12,
+            completion_tokens=5,
+            cost_usd=0.0,
+            latency_ms=2,
+        ),
+    ]
+
+    with (
+        patch.object(adk_runner, "_adk_db_url", return_value=f"sqlite+aiosqlite:///{db_file.as_posix()}"),
+        patch("agent_service.agents.ide.graph._resolve_budget", return_value=RunBudget(max_tokens=10000, max_usd=1.0, max_wallclock_seconds=60, max_retries=1)),
+        patch("agent_service.agents.ide.graph._router.complete_with_tools", AsyncMock(side_effect=calls)),
+        # First enter an unrecognized typo '?', then choose 'f' and provide feedback
+        patch("builtins.input", side_effect=["?", "f", "Use a.html instead"]),
+    ):
+        display = cli._StreamDisplay()
+        turn = run_ide_turn("cli-fb-test", str(tmp_path), "Create a.txt", approval_policy="safe", engine="adk", on_event=display.on_event)
+        res, pol = cli._handle_approval("cli-fb-test", str(tmp_path), turn, display, policy="safe", engine="adk")
+
+    out = capsys.readouterr().out
+    assert "[y]" in out and "[a]" in out and "[n]" in out and "[f]" in out
+    assert "Unrecognized option" in out
+    assert res["status"] == "completed"
+    assert pol == "safe"
+    assert not (tmp_path / "a.txt").exists()
+
+
+def test_collapsed_approval_toggles_with_v_and_ptk_widget(tmp_path: Path, capsys):
+    db_file = tmp_path / "adk_collapse.db"
+    target = tmp_path / "script.js"
+    target.write_text("const a = 1;\n", encoding="utf-8")
+
+    calls = [
+        LLMResponse(
+            content="",
+            tool_calls=[{
+                "id": "tc_edit",
+                "type": "function",
+                "function": {"name": "search_replace", "arguments": '{"file_path": "script.js", "old_text": "const a = 1;", "new_text": "const a = 42;"}'},
+            }],
+            model_used="openai/gpt-4.1",
+            prompt_tokens=10,
+            completion_tokens=5,
+            cost_usd=0.0,
+            latency_ms=2,
+        ),
+        LLMResponse(
+            content="Updated script.js.",
+            tool_calls=[],
+            model_used="openai/gpt-4.1",
+            prompt_tokens=10,
+            completion_tokens=5,
+            cost_usd=0.0,
+            latency_ms=2,
+        ),
+    ]
+
+    with (
+        patch.object(adk_runner, "_adk_db_url", return_value=f"sqlite+aiosqlite:///{db_file.as_posix()}"),
+        patch("agent_service.agents.ide.graph._resolve_budget", return_value=RunBudget(max_tokens=10000, max_usd=1.0, max_wallclock_seconds=60, max_retries=1)),
+        patch("agent_service.agents.ide.graph._router.complete_with_tools", AsyncMock(side_effect=calls)),
+        # Starts collapsed -> press 'v' to view code -> press 'y' to approve
+        patch("builtins.input", side_effect=["v", "y"]),
+    ):
+        display = cli._StreamDisplay()
+        turn = run_ide_turn("cli-collapse", str(tmp_path), "Update script.js", approval_policy="safe", engine="adk", on_event=display.on_event)
+        res, _ = cli._handle_approval("cli-collapse", str(tmp_path), turn, display, policy="safe", engine="adk")
+
+    out = capsys.readouterr().out
+    assert "Code hidden" in out
+    assert "const a = 42;" in out
+    assert res["status"] == "completed"
+    assert "const a = 42;" in target.read_text(encoding="utf-8")
+
+    # Verify interactive PTK inline Application handles Down arrow (expand) + 'y' cleanly
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    orig_app_cls = cli.Application
+    captured_apps = []
+
+    class PatchedApp(orig_app_cls):
+        def __init__(self, *args, **kwargs):
+            self._pipe_cm = create_pipe_input()
+            self._pipe = self._pipe_cm.__enter__()
+            kwargs["input"] = self._pipe
+            kwargs["output"] = DummyOutput()
+            super().__init__(*args, **kwargs)
+            captured_apps.append(self)
+
+        def run(self, *args, **kwargs):
+            try:
+                # Send Down arrow (\x1b[B) to expand, then 'y' to approve
+                self._pipe.send_text("\x1b[By")
+                return super().run(*args, **kwargs)
+            finally:
+                self._pipe_cm.__exit__(None, None, None)
+
+    tc = {"id": "tc1", "name": "create_file", "arguments": {"file_path": "demo.js", "content": "console.log(1);\n"}}
+    with patch.object(cli, "Application", PatchedApp):
+        choice = cli._ptk_approval_prompt(str(tmp_path), [tc], has_outside=False, allow_label="Allow all file edits this session")
+    assert choice == "y"
+    assert len(captured_apps) == 1

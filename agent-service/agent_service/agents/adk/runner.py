@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from google.adk.agents import RunConfig
+from google.adk.agents.invocation_context import LlmCallsLimitExceededError
 from google.adk.events import Event, EventActions
 from google.adk.runners import Runner
 from google.adk.sessions import DatabaseSessionService
@@ -49,7 +50,10 @@ def _run_coro(coro):
     """Run an async coroutine from sync code safely (even if a loop exists on this thread)."""
     try:
         asyncio.get_running_loop()
+        has_loop = True
     except RuntimeError:
+        has_loop = False
+    if not has_loop:
         return asyncio.run(coro)
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(asyncio.run, coro).result()
@@ -147,6 +151,22 @@ async def _drive_runner(
                 fallback_reply = txt
                 if ev.author == root_name:
                     root_reply = txt
+    except LlmCallsLimitExceededError:
+        runtime.emit({"type": "llm_end"})
+        runtime.error_status = "completed"
+        runtime.error_message = None
+        if not root_reply and not fallback_reply:
+            fallback_reply = (
+                f"Stopped after reaching the maximum {_MAX_LLM_CALLS_PER_TURN} model steps for this turn. "
+                "Try narrowing the request or breaking it into smaller steps."
+            )
+    except Exception as exc:
+        runtime.emit({"type": "llm_end"})
+        log.exception("[adk:%s] Runner execution error: %s", session_id, exc)
+        if not runtime.error_status:
+            runtime.error_status = "failed"
+        if not runtime.error_message:
+            runtime.error_message = str(exc)
     finally:
         await runner.close()
 
@@ -331,6 +351,7 @@ async def _resume_adk_approval_async(
     decision: str,
     feedback: str,
     on_event: Optional[Callable[[dict], None]],
+    approval_policy: Optional[ApprovalPolicy] = None,
 ) -> dict[str, Any]:
     session_service = _create_session_service()
     try:
@@ -371,6 +392,11 @@ async def _resume_adk_approval_async(
             for conf in pending["confirmations"]
         ]
 
+        effective_policy = approval_policy or pending.get("approval_policy", state.get("approval_policy", "safe"))
+        resume_delta: dict[str, Any] = {"_adk_pending_approval": None}
+        if approval_policy is not None:
+            resume_delta["approval_policy"] = effective_policy
+
         register_runtime(runtime)
         try:
             return await _drive_runner(
@@ -378,12 +404,12 @@ async def _resume_adk_approval_async(
                 session_id=session_id,
                 workspace_path=str(pending.get("workspace_path") or state.get("workspace_path", "")),
                 mode=pending.get("mode", state.get("mode", "agent")),
-                approval_policy=pending.get("approval_policy", state.get("approval_policy", "safe")),
+                approval_policy=effective_policy,
                 llm_profile=llm_profile,
                 allow_external_paths=bool(pending.get("allow_external_paths", state.get("allow_external_paths", False))),
                 new_message=types.Content(role="user", parts=resp_parts),
                 invocation_id=pending.get("invocation_id"),
-                state_delta={"_adk_pending_approval": None},
+                state_delta=resume_delta,
                 runtime=runtime,
             )
         finally:
@@ -478,14 +504,44 @@ def resume_adk_approval(
     decision: str,
     feedback: str = "",
     on_event: Optional[Callable[[dict], None]] = None,
+    approval_policy: Optional[ApprovalPolicy] = None,
 ) -> dict[str, Any]:
     """Resume a paused ADK turn after user approves or rejects pending tool calls."""
-    return _run_coro(_resume_adk_approval_async(session_id, decision, feedback, on_event))
+    return _run_coro(_resume_adk_approval_async(session_id, decision, feedback, on_event, approval_policy=approval_policy))
 
 
 def get_adk_session_info(session_id: str, llm_profile: str = "default") -> dict[str, Any]:
     """Return UI-safe message history, steps, budget, and context stats for an ADK session."""
     return _run_coro(_get_adk_session_info_async(session_id, llm_profile))
+
+
+async def _list_adk_sessions_async(limit: int = 15) -> list[dict[str, Any]]:
+    session_service = _create_session_service()
+    try:
+        resp = await session_service.list_sessions(app_name=_APP_NAME, user_id=_USER_ID)
+        sessions = getattr(resp, "sessions", []) or []
+        sessions_sorted = sorted(
+            sessions,
+            key=lambda s: float(getattr(s, "last_update_time", 0.0) or 0.0),
+            reverse=True,
+        )
+        out: list[dict[str, Any]] = []
+        for s in sessions_sorted[:limit]:
+            st = dict(getattr(s, "state", {}) or {})
+            out.append({
+                "session_id": s.id,
+                "workspace_path": str(st.get("workspace_path", "")),
+                "mode": str(st.get("mode", "agent")),
+                "last_update_time": float(getattr(s, "last_update_time", 0.0) or 0.0),
+            })
+        return out
+    finally:
+        await session_service.close()
+
+
+def list_adk_sessions(limit: int = 15) -> list[dict[str, Any]]:
+    """List recent persisted ADK sessions sorted newest first."""
+    return _run_coro(_list_adk_sessions_async(limit=limit))
 
 
 def delete_adk_session(session_id: str) -> None:

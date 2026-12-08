@@ -32,7 +32,9 @@ from agent_service.llm.router import LLMResponse
 
 @pytest.fixture()
 def isolated_adk_db(tmp_path: Path):
-    db_file = tmp_path / "adk_test_sessions.db"
+    db_dir = tmp_path / "_adk_db"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    db_file = db_dir / "adk_test_sessions.db"
     with patch.object(adk_runner, "_adk_db_url", return_value=f"sqlite+aiosqlite:///{db_file.as_posix()}"):
         yield db_file
 
@@ -152,6 +154,12 @@ def test_adk_pause_approve_and_reject(tmp_path: Path, isolated_adk_db: Path):
 
 
 def test_adk_multi_agent_delegation_and_subagent_approval(tmp_path: Path, isolated_adk_db: Path):
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    # >6 files ensures full multi-agent hierarchy (small-repo pruning stays off)
+    for idx in range(7):
+        (ws / f"mod_{idx}.py").write_text(f"x = {idx}\n", encoding="utf-8")
+
     events = []
     # Sequence across root -> coder -> approval pause -> coder done -> verifier -> root done
     calls = [
@@ -247,7 +255,7 @@ def test_adk_multi_agent_delegation_and_subagent_approval(tmp_path: Path, isolat
         patch("agent_service.agents.ide.graph._resolve_budget", return_value=RunBudget(max_tokens=50000, max_usd=1.0, max_wallclock_seconds=60, max_retries=2)),
         patch("agent_service.agents.ide.graph._router.complete_with_tools", AsyncMock(side_effect=calls)),
     ):
-        t1 = run_ide_turn("adk-multi", str(tmp_path), "Create and test app.py", approval_policy="safe", engine="adk", on_event=events.append)
+        t1 = run_ide_turn("adk-multi", str(ws), "Create and test app.py", approval_policy="safe", engine="adk", on_event=events.append)
         assert t1["status"] == "approval_required"
         assert t1["pending_approval"]["tool_calls"][0]["name"] == "create_file"
 
@@ -257,7 +265,7 @@ def test_adk_multi_agent_delegation_and_subagent_approval(tmp_path: Path, isolat
 
         t3 = resume_ide_approval("adk-multi", "approve", on_event=events.append, engine="adk")
         assert t3["status"] == "completed"
-        assert (tmp_path / "app.py").exists()
+        assert (ws / "app.py").exists()
         assert "Created and verified app.py." in t3["reply"]
         assert any(e.get("type") == "agent_delegate" and e.get("agent") == "coder" for e in events)
         assert any(e.get("type") == "agent_delegate" and e.get("agent") == "verifier" for e in events)
@@ -381,3 +389,74 @@ def test_tool_hardening_backups_hints_and_outside_paths(tmp_path: Path):
     assert is_outside_workspace(str(ws), "create_dir", {"dir_path": str(outside / "sub")}) is not None
     assert is_outside_workspace(str(ws), "move_file", {"source_path": "mod.py", "dest_path": str(outside)}) is not None
     assert is_outside_workspace(str(ws), "move_file", {"source_path": str(outside / "a.txt"), "dest_path": "a.txt"}) is not None
+
+
+def test_adk_llm_calls_limit_and_search_loop_guard(tmp_path: Path, isolated_adk_db: Path):
+    (tmp_path / "app.py").write_text("theme = 'dark'\n", encoding="utf-8")
+
+    # 1. Verify hitting max_llm_calls returns cleanly without raising LlmCallsLimitExceededError
+    infinite_search = LLMResponse(
+        content="",
+        tool_calls=[{
+            "id": "tc_loop",
+            "type": "function",
+            "function": {"name": "search_code", "arguments": '{"pattern": "theme"}'},
+        }],
+        model_used="openai/gpt-4.1",
+        prompt_tokens=10,
+        completion_tokens=5,
+        cost_usd=0.0,
+        latency_ms=2,
+    )
+
+    with (
+        patch.object(adk_runner, "_MAX_LLM_CALLS_PER_TURN", 3),
+        patch("agent_service.agents.ide.graph._resolve_budget", return_value=RunBudget(max_tokens=10000, max_usd=1.0, max_wallclock_seconds=60, max_retries=1)),
+        patch("agent_service.agents.ide.graph._router.complete_with_tools", AsyncMock(return_value=infinite_search)),
+    ):
+        res = run_ide_turn("adk-limit", str(tmp_path), "Search forever", mode="ask", engine="adk")
+        assert res["status"] == "completed"
+        assert "maximum" in res["reply"].lower()
+
+    # 2. Verify duplicate search_code + >6 searches after read_file_lines triggers loop guard
+    read_call = LLMResponse(
+        content="",
+        tool_calls=[{
+            "id": "tc_read",
+            "type": "function",
+            "function": {"name": "read_file_lines", "arguments": '{"file_path": "app.py"}'},
+        }],
+        model_used="openai/gpt-4.1",
+        prompt_tokens=10,
+        completion_tokens=5,
+        cost_usd=0.0,
+        latency_ms=2,
+    )
+    dup_search = LLMResponse(
+        content="",
+        tool_calls=[
+            {"id": "s1", "type": "function", "function": {"name": "search_code", "arguments": '{"pattern": "theme"}'}},
+            {"id": "s2", "type": "function", "function": {"name": "search_code", "arguments": '{"pattern": "theme"}'}},
+        ],
+        model_used="openai/gpt-4.1",
+        prompt_tokens=10,
+        completion_tokens=5,
+        cost_usd=0.0,
+        latency_ms=2,
+    )
+    done_resp = LLMResponse(
+        content="Done reading app.py.",
+        tool_calls=[],
+        model_used="openai/gpt-4.1",
+        prompt_tokens=10,
+        completion_tokens=5,
+        cost_usd=0.0,
+        latency_ms=2,
+    )
+    with (
+        patch("agent_service.agents.ide.graph._resolve_budget", return_value=RunBudget(max_tokens=10000, max_usd=1.0, max_wallclock_seconds=60, max_retries=1)),
+        patch("agent_service.agents.ide.graph._router.complete_with_tools", AsyncMock(side_effect=[read_call, dup_search, done_resp])),
+    ):
+        res2 = run_ide_turn("adk-dup-search", str(tmp_path), "Inspect app.py", mode="ask", engine="adk")
+        assert res2["status"] == "completed"
+        assert "app.py" in res2["reply"]

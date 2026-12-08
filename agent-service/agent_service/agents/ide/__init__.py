@@ -74,11 +74,24 @@ def resume_ide_approval(
     feedback: str = "",
     on_event: Optional[Callable[[dict], None]] = None,
     engine: Optional[str] = None,
+    approval_policy: Optional[ApprovalPolicy] = None,
 ) -> dict:
     chosen = _resolve_engine(session_id, engine)
     if chosen == "adk":
-        return _adk().resume_adk_approval(session_id, decision, feedback, on_event=on_event)
-    return _lg_resume_ide_approval(session_id, decision, feedback, on_event=on_event)
+        return _adk().resume_adk_approval(
+            session_id,
+            decision,
+            feedback,
+            on_event=on_event,
+            approval_policy=approval_policy,
+        )
+    return _lg_resume_ide_approval(
+        session_id,
+        decision,
+        feedback,
+        on_event=on_event,
+        approval_policy=approval_policy,
+    )
 
 
 def compact_ide_session(
@@ -121,6 +134,10 @@ def request_ide_cancel(session_id: str, engine: Optional[str] = None) -> None:
         _lg_request_ide_cancel(session_id)
 
 
+def list_ide_sessions(limit: int = 15) -> list[dict]:
+    return _adk().list_adk_sessions(limit=limit)
+
+
 def delete_ide_session(session_id: str) -> None:
     _session_engines.pop(session_id, None)
     delete_checkpoint(f"ide-{session_id}")
@@ -132,6 +149,7 @@ __all__ = [
     "resume_ide_approval",
     "compact_ide_session",
     "get_ide_session_info",
+    "list_ide_sessions",
     "request_ide_cancel",
     "delete_ide_session",
 ]

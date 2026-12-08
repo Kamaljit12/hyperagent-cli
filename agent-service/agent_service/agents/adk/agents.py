@@ -26,6 +26,7 @@ from .tools import (
     EDIT_MODE_TOOLS,
     EXPLORER_TOOLS,
     VERIFIER_TOOLS,
+    update_steps,
 )
 
 _EXPLORER_INSTRUCTION = (
@@ -38,24 +39,30 @@ _EXPLORER_INSTRUCTION = (
 )
 
 _ARCHITECT_INSTRUCTION = (
-    "You are the Architect specialist for Hyper Agent. "
-    "Analyze the task and codebase context, call update_steps to outline a short ordered checklist "
-    "(first step in_progress), and produce a clear, concrete file-by-file modification plan. "
-    "Do not edit files directly."
+    "You are the Architect/Planner specialist for Hyper Agent. "
+    "Analyze the task and the context already provided in the request. "
+    "Only read files whose contents were NOT already given to you. "
+    "Call update_steps to outline a short ordered checklist (first step in_progress), "
+    "and return a concise structured plan with these exact sections:\n"
+    "1. **Affected Files**: list each file to create/modify/delete\n"
+    "2. **Step-by-Step Plan**: concrete edits per file\n"
+    "3. **Verification Commands**: exact lint/typecheck/test commands to verify the work\n"
+    "4. **Risks / Edge Cases**: any breaking changes or assumptions\n"
+    "Do NOT edit files directly."
 )
 
 _CODER_INSTRUCTION = (
     "You are the Coder specialist for Hyper Agent. "
     "Implement the requested code changes cleanly using search_replace, create_file, create_dir, move_file, or delete_file. "
-    "Read target files before editing if you do not already have their exact lines. "
+    "Do NOT re-list or re-read files whose contents were already provided in your request. "
     "Never paste full code blocks in chat as a substitute for calling file tools. "
-    "Update step statuses with update_steps when tracking multi-step work, and report exact modified files."
+    "Report exact modified files concisely."
 )
 
 _VERIFIER_INSTRUCTION = (
     "You are the Verifier specialist for Hyper Agent. "
-    "Verify code changes by running relevant tests, linters, type checks, or build commands with run_command, "
-    "and inspect git_diff to ensure changes are clean and complete. "
+    "First call `verify_project` to run auto-detected lint/typecheck/test checks (or `run_command` for custom checks), "
+    "and inspect `git_diff` to ensure changes are clean and complete. "
     "If checks fail, report the exact failing command, exit code, and relevant error lines so Coder can fix them."
 )
 
@@ -63,13 +70,13 @@ _ORCHESTRATOR_CORE = (
     "You are Hyper Agent, an expert interactive AI coding orchestrator.\n"
     "Operating rules:\n"
     "1. Casual greetings or chitchat ('Hi', 'Hello', 'Thanks'): reply in 1-2 natural sentences WITHOUT calling any tools or sub-agents.\n"
-    "2. Simple 1-step questions or small single-file tasks: handle them directly with your own tools to stay fast.\n"
-    "3. Multi-file, debugging, research-heavy, or feature tasks: coordinate your specialist sub-agents:\n"
-    "   - Call `explorer` to inspect unfamiliar codebases or fetch web docs.\n"
-    "   - Call `architect` to plan multi-step work and update the live checklist (`update_steps`).\n"
-    "   - Call `coder` to implement file edits cleanly.\n"
-    "   - Call `verifier` (when available) to run tests/checks and inspect `git_diff`. "
-    "If verification fails, send the exact error back to `coder` and re-verify (up to 3 fix cycles) before finishing.\n"
+    "2. Fast direct execution (DEFAULT for small tasks & small repos): "
+    "If the workspace has <= 6 files, OR the task touches 1-3 files, OR you have already read the relevant files yourself, "
+    "DO NOT delegate to `explorer`, `architect`, or `coder`—execute the edits and checks DIRECTLY using your own tools (`search_replace`, `create_file`, `run_command`). "
+    "Once you have read the target files, do NOT run repeated `search_code` calls for CSS classes, IDs, or symbols inside them—read remaining lines with `read_file_lines` if truncated and move straight to editing.\n"
+    "3. Sub-agent delegation (ONLY for large/complex multi-module tasks): "
+    "Use `explorer` (unfamiliar large codebases/web docs), `architect` (multi-module plans), `coder` (edits), and `verifier` (tests/fixes) "
+    "only when separation saves context. Whenever you delegate, include the exact file paths and relevant facts you already know so sub-agents do not re-read the same files.\n"
     "4. External paths: if asked about files outside the workspace (e.g. Desktop, Downloads, ~/...), "
     "ALWAYS inspect them via tools (`list_files`, `read_file_lines`, `search_code`)—never answer from Workspace Files.\n"
     "5. App startup: when asked to run/preview an app, detect the project type from Workspace Files and start it "
@@ -86,6 +93,18 @@ def _workspace_context_block(workspace_path: str) -> str:
     return full[idx:] if idx != -1 else ""
 
 
+def _is_small_workspace(workspace_path: str) -> bool:
+    """Return True for existing small repos (1-6 files) that benefit from direct execution."""
+    try:
+        from ...tools import list_files
+
+        entries = list_files(workspace_path, max_depth=3, max_results=20)
+        file_count = sum(1 for e in entries if e.get("type") == "file")
+        return 1 <= file_count <= 6
+    except Exception:
+        return False
+
+
 def build_root_agent(
     *,
     mode: IDEMode,
@@ -95,11 +114,14 @@ def build_root_agent(
 ) -> LlmAgent:
     """Build the mode-appropriate ADK root agent (and specialist sub-agents)."""
     ws_ctx = _workspace_context_block(workspace_path)
+    small_ws = _is_small_workspace(workspace_path)
 
     explorer = LlmAgent(
         name="explorer",
-        description="Read-only codebase and web researcher. Use for inspecting files, symbols, git diffs, and web docs.",
+        description="Read-only codebase and web researcher. Use for inspecting large unfamiliar repos or web docs.",
         mode="single_turn" if mode != "ask" else None,
+        disallow_transfer_to_parent=(mode != "ask"),
+        disallow_transfer_to_peers=(mode != "ask"),
         model=ADKRouterLlm(
             model="hyperagent/architect",
             role="ARCHITECT",
@@ -116,10 +138,30 @@ def build_root_agent(
     if mode == "ask":
         return explorer
 
+    if mode == "plan":
+        return LlmAgent(
+            name="architect",
+            description="Read-only Planner that inspects context and produces a structured implementation plan.",
+            model=ADKRouterLlm(
+                model="hyperagent/architect",
+                role="ARCHITECT",
+                agent_label="Architect",
+                profile_name=profile_name,
+                session_id=session_id,
+            ),
+            instruction=_ARCHITECT_INSTRUCTION + ws_ctx,
+            tools=EXPLORER_TOOLS + [update_steps],
+            output_key="plan",
+            before_tool_callback=before_tool_callback,
+            after_tool_callback=after_tool_callback,
+        )
+
     architect = LlmAgent(
         name="architect",
-        description="Planner and checklist manager. Use to design multi-file implementation plans and update_steps.",
+        description="Planner and checklist manager. Use only for large multi-module planning and update_steps.",
         mode="single_turn",
+        disallow_transfer_to_parent=True,
+        disallow_transfer_to_peers=True,
         model=ADKRouterLlm(
             model="hyperagent/architect",
             role="ARCHITECT",
@@ -129,14 +171,17 @@ def build_root_agent(
         ),
         instruction=_ARCHITECT_INSTRUCTION + ws_ctx,
         tools=ARCHITECT_TOOLS,
+        output_key="plan",
         before_tool_callback=before_tool_callback,
         after_tool_callback=after_tool_callback,
     )
 
     coder = LlmAgent(
         name="coder",
-        description="Code editor specialist. Use to create, modify, move, or delete files safely with syntax checks.",
+        description="Code editor specialist. Use only for large delegated multi-file implementations.",
         mode="single_turn",
+        disallow_transfer_to_parent=True,
+        disallow_transfer_to_peers=True,
         model=ADKRouterLlm(
             model="hyperagent/coder",
             role="CODER",
@@ -150,7 +195,7 @@ def build_root_agent(
         after_tool_callback=after_tool_callback,
     )
 
-    sub_agents: list[LlmAgent] = [explorer, architect, coder]
+    sub_agents: list[LlmAgent] = [] if small_ws else [explorer, architect, coder]
     root_tools = list(EDIT_MODE_TOOLS)
 
     if mode == "agent":
@@ -158,6 +203,8 @@ def build_root_agent(
             name="verifier",
             description="Test and verification specialist. Use to run tests/linters via run_command and check git_diff.",
             mode="single_turn",
+            disallow_transfer_to_parent=True,
+            disallow_transfer_to_peers=True,
             model=ADKRouterLlm(
                 model="hyperagent/self_correct",
                 role="SELF_CORRECT",
@@ -170,7 +217,8 @@ def build_root_agent(
             before_tool_callback=before_tool_callback,
             after_tool_callback=after_tool_callback,
         )
-        sub_agents.append(verifier)
+        if not small_ws:
+            sub_agents.append(verifier)
         root_tools = list(AGENT_MODE_TOOLS)
 
     return LlmAgent(

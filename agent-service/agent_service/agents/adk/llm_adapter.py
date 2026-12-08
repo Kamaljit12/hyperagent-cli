@@ -41,6 +41,9 @@ class AdkTurnRuntime:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     last_modified_by_call: dict[str, list[str]] = field(default_factory=dict)
     pending_tool_calls: list[dict] = field(default_factory=list)
+    read_cache: dict[tuple[str, str, int, int], dict[str, Any]] = field(default_factory=dict)
+    search_cache: dict[tuple[str, str, str, bool], dict[str, Any]] = field(default_factory=dict)
+    search_count: int = 0
     error_status: Optional[str] = None
     error_message: Optional[str] = None
 
@@ -205,6 +208,40 @@ def _llm_request_to_openai(llm_request: LlmRequest) -> tuple[list[dict[str, Any]
     return messages, tools
 
 
+def _mask_old_observations(messages: list[dict[str, Any]], *, keep_recent: int = 4, max_chars: int = 500) -> list[dict[str, Any]]:
+    """Compress bulky tool outputs older than the most recent `keep_recent` tool messages."""
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    if len(tool_indices) <= keep_recent:
+        return messages
+    stale = set(tool_indices[:-keep_recent])
+    masked: list[dict[str, Any]] = []
+    for idx, m in enumerate(messages):
+        if idx not in stale:
+            masked.append(m)
+            continue
+        raw = str(m.get("content", ""))
+        if len(raw) <= max_chars:
+            masked.append(m)
+            continue
+        summary = f"Earlier tool output ({len(raw)} chars) omitted to save context."
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                if "file" in parsed:
+                    summary = f"Earlier read/edit of {parsed['file']} ({len(raw)} chars) omitted."
+                elif "files" in parsed and isinstance(parsed["files"], list):
+                    names = ", ".join(str(x.get("file", "")) for x in parsed["files"][:4])
+                    summary = f"Earlier batch read ({names}) omitted."
+                elif "hits" in parsed:
+                    summary = f"Earlier search ({len(parsed['hits'])} hits) omitted."
+                elif "command" in parsed:
+                    summary = f"Earlier command '{parsed['command']}' (exit {parsed.get('exit_code')}) omitted."
+        except Exception:
+            pass
+        masked.append({**m, "content": json.dumps({"omitted": True, "summary": summary})})
+    return masked
+
+
 class ADKRouterLlm(BaseLlm):
     """Google ADK BaseLlm backed by Hyper Agent's LLMRouter."""
 
@@ -231,6 +268,7 @@ class ADKRouterLlm(BaseLlm):
             return
 
         messages, tool_schemas = _llm_request_to_openai(llm_request)
+        messages = _mask_old_observations(messages)
 
         if runtime:
             runtime.emit({

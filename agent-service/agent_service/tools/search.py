@@ -87,6 +87,8 @@ def search(
         f"--max-count={max_results}",
         "--no-heading",
     ]
+    for skip_dir in sorted(_SKIP_DIRS):
+        cmd += ["--glob", f"!{skip_dir}/**"]
 
     if fixed_strings:
         cmd.append("--fixed-strings")

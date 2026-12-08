@@ -13,6 +13,7 @@ Usage:
     spec = response.parsed
 """
 
+import asyncio
 import os
 import time
 import logging
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Literal, Optional, Type
 
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+os.environ.setdefault("LITELLM_LOG", "ERROR")
 
 import litellm
 from pydantic import BaseModel
@@ -87,9 +89,45 @@ class LLMResponse(BaseModel):
         )
 
 
+_TRANSIENT_MARKERS = (
+    "503",
+    "429",
+    "unavailable",
+    "high demand",
+    "resource_exhausted",
+    "rate limit",
+    "overloaded",
+    "temporarily",
+    "try again later",
+)
+
+
+_COOLDOWN_SECONDS = 60.0
+_PROVIDER_COOLDOWNS: dict[tuple[str, str], float] = {}
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_MARKERS)
+
+
+def _cooldown_key(role_cfg: RoleConfig) -> tuple[str, str]:
+    return (role_cfg.litellm_model(), role_cfg.api_base or "")
+
+
+def _in_cooldown(role_cfg: RoleConfig) -> bool:
+    until = _PROVIDER_COOLDOWNS.get(_cooldown_key(role_cfg), 0.0)
+    return time.monotonic() < until
+
+
+def _mark_cooldown(role_cfg: RoleConfig) -> None:
+    _PROVIDER_COOLDOWNS[_cooldown_key(role_cfg)] = time.monotonic() + _COOLDOWN_SECONDS
+
+
 class LLMRouter:
     def __init__(self):
         litellm.set_verbose = False
+        litellm.suppress_debug_info = True
         litellm.drop_params = True
 
     # ── Profile-based model chain ──────────────────────────────────────────────
@@ -148,6 +186,10 @@ class LLMRouter:
             )
 
         chain = self._chain_from_profile(role, profile)
+        if len(chain) > 1:
+            healthy = [cfg for cfg in chain if not _in_cooldown(cfg)]
+            if healthy:
+                chain = healthy
         last_error: Exception | None = None
 
         for idx, role_cfg in enumerate(chain):
@@ -258,6 +300,10 @@ class LLMRouter:
             )
 
         chain = self._chain_from_profile(role, profile)
+        if len(chain) > 1:
+            healthy = [cfg for cfg in chain if not _in_cooldown(cfg)]
+            if healthy:
+                chain = healthy
         last_error: Exception | None = None
 
         for idx, role_cfg in enumerate(chain):
@@ -283,103 +329,117 @@ class LLMRouter:
                 kwargs["stream"] = True
                 kwargs["stream_options"] = {"include_usage": True}
 
-            try:
-                start = time.monotonic()
-                if on_token is not None:
-                    stream = await litellm.acompletion(**kwargs)
-                    content_parts: list[str] = []
-                    tc_accum: dict[int, dict] = {}
-                    prompt_tokens = 0
-                    completion_tokens = 0
-                    async for chunk in stream:
-                        usage_chunk = getattr(chunk, "usage", None)
-                        if usage_chunk:
-                            prompt_tokens = getattr(usage_chunk, "prompt_tokens", 0) or prompt_tokens
-                            completion_tokens = getattr(usage_chunk, "completion_tokens", 0) or completion_tokens
-                        choices = getattr(chunk, "choices", None) or []
-                        if not choices:
-                            continue
-                        delta = getattr(choices[0], "delta", None)
-                        if not delta:
-                            continue
-                        text_delta = getattr(delta, "content", None)
-                        if text_delta:
-                            content_parts.append(text_delta)
-                            on_token(text_delta)
-                        raw_tc_deltas = getattr(delta, "tool_calls", None) or []
-                        for tc_d in raw_tc_deltas:
-                            t_idx = getattr(tc_d, "index", 0) or 0
-                            entry = tc_accum.setdefault(
-                                t_idx,
-                                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                            )
-                            if getattr(tc_d, "id", None):
-                                entry["id"] = tc_d.id
-                            fn_d = getattr(tc_d, "function", None)
-                            if fn_d:
-                                if getattr(fn_d, "name", None):
-                                    entry["function"]["name"] += fn_d.name
-                                if getattr(fn_d, "arguments", None):
-                                    entry["function"]["arguments"] += fn_d.arguments
-                    latency_ms = int((time.monotonic() - start) * 1000)
-                    content = "".join(content_parts)
-                    tool_calls = [tc_accum[k] for k in sorted(tc_accum)]
-                    cost = 0.0
-                else:
-                    raw_response = await litellm.acompletion(**kwargs)
-                    latency_ms = int((time.monotonic() - start) * 1000)
-
-                    msg = raw_response.choices[0].message
-                    content = msg.content or ""
-                    raw_calls = getattr(msg, "tool_calls", None) or []
-                    tool_calls = []
-                    for tc in raw_calls:
-                        if isinstance(tc, dict):
-                            tool_calls.append(tc)
-                        else:
-                            fn = getattr(tc, "function", None)
-                            tool_calls.append({
-                                "id": getattr(tc, "id", ""),
-                                "type": "function",
-                                "function": {
-                                    "name": getattr(fn, "name", "") if fn else "",
-                                    "arguments": getattr(fn, "arguments", "{}") if fn else "{}",
-                                },
-                            })
-
-                    usage = getattr(raw_response, "usage", None)
-                    prompt_tokens = usage.prompt_tokens if usage else 0
-                    completion_tokens = usage.completion_tokens if usage else 0
-                    try:
-                        cost = litellm.completion_cost(completion_response=raw_response)
-                    except Exception:
+            max_attempts = 3
+            for attempt in range(max_attempts):
+                streamed_any = False
+                try:
+                    start = time.monotonic()
+                    if on_token is not None:
+                        stream = await litellm.acompletion(**kwargs)
+                        content_parts: list[str] = []
+                        tc_accum: dict[int, dict] = {}
+                        prompt_tokens = 0
+                        completion_tokens = 0
+                        async for chunk in stream:
+                            usage_chunk = getattr(chunk, "usage", None)
+                            if usage_chunk:
+                                prompt_tokens = getattr(usage_chunk, "prompt_tokens", 0) or prompt_tokens
+                                completion_tokens = getattr(usage_chunk, "completion_tokens", 0) or completion_tokens
+                            choices = getattr(chunk, "choices", None) or []
+                            if not choices:
+                                continue
+                            delta = getattr(choices[0], "delta", None)
+                            if not delta:
+                                continue
+                            text_delta = getattr(delta, "content", None)
+                            if text_delta:
+                                streamed_any = True
+                                content_parts.append(text_delta)
+                                on_token(text_delta)
+                            raw_tc_deltas = getattr(delta, "tool_calls", None) or []
+                            for tc_d in raw_tc_deltas:
+                                t_idx = getattr(tc_d, "index", 0) or 0
+                                entry = tc_accum.setdefault(
+                                    t_idx,
+                                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                                )
+                                if getattr(tc_d, "id", None):
+                                    entry["id"] = tc_d.id
+                                fn_d = getattr(tc_d, "function", None)
+                                if fn_d:
+                                    if getattr(fn_d, "name", None):
+                                        entry["function"]["name"] += fn_d.name
+                                    if getattr(fn_d, "arguments", None):
+                                        entry["function"]["arguments"] += fn_d.arguments
+                        latency_ms = int((time.monotonic() - start) * 1000)
+                        content = "".join(content_parts)
+                        tool_calls = [tc_accum[k] for k in sorted(tc_accum)]
                         cost = 0.0
+                    else:
+                        raw_response = await litellm.acompletion(**kwargs)
+                        latency_ms = int((time.monotonic() - start) * 1000)
 
-                result = LLMResponse(
-                    content=content,
-                    tool_calls=tool_calls,
-                    model_used=role_cfg.litellm_model(),
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    cost_usd=cost,
-                    latency_ms=latency_ms,
-                    fell_back=fell_back,
-                )
+                        msg = raw_response.choices[0].message
+                        content = msg.content or ""
+                        raw_calls = getattr(msg, "tool_calls", None) or []
+                        tool_calls = []
+                        for tc in raw_calls:
+                            if isinstance(tc, dict):
+                                tool_calls.append(tc)
+                            else:
+                                fn = getattr(tc, "function", None)
+                                tool_calls.append({
+                                    "id": getattr(tc, "id", ""),
+                                    "type": "function",
+                                    "function": {
+                                        "name": getattr(fn, "name", "") if fn else "",
+                                        "arguments": getattr(fn, "arguments", "{}") if fn else "{}",
+                                    },
+                                })
 
-                if budget:
-                    budget.record_call(
-                        tokens=result.prompt_tokens + result.completion_tokens,
-                        cost_usd=result.cost_usd,
+                        usage = getattr(raw_response, "usage", None)
+                        prompt_tokens = usage.prompt_tokens if usage else 0
+                        completion_tokens = usage.completion_tokens if usage else 0
+                        try:
+                            cost = litellm.completion_cost(completion_response=raw_response)
+                        except Exception:
+                            cost = 0.0
+
+                    result = LLMResponse(
+                        content=content,
+                        tool_calls=tool_calls,
+                        model_used=role_cfg.litellm_model(),
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        cost_usd=cost,
+                        latency_ms=latency_ms,
+                        fell_back=fell_back,
                     )
 
-                return result
-            except BudgetExceededError:
-                raise
-            except Exception as exc:
-                log.warning("Model %s failed for role %s (tools): %s",
-                            role_cfg.litellm_model(), role, exc)
-                last_error = exc
-                continue
+                    if budget:
+                        budget.record_call(
+                            tokens=result.prompt_tokens + result.completion_tokens,
+                            cost_usd=result.cost_usd,
+                        )
+
+                    return result
+                except BudgetExceededError:
+                    raise
+                except Exception as exc:
+                    if not streamed_any and attempt + 1 < max_attempts and _is_transient_error(exc):
+                        delay = 1.0 * (attempt + 1)
+                        log.info(
+                            "Transient error on %s (attempt %d/%d), retrying in %.1fs: %s",
+                            role_cfg.litellm_model(), attempt + 1, max_attempts, delay, exc,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    log.warning("Model %s failed for role %s (tools): %s",
+                                role_cfg.litellm_model(), role, exc)
+                    if _is_transient_error(exc) and len(chain) > 1:
+                        _mark_cooldown(role_cfg)
+                    last_error = exc
+                    break
 
         raise RuntimeError(
             f"All providers exhausted for role '{role}' "

@@ -156,3 +156,105 @@ def _safe_env() -> dict:
         if any(word in key.upper() for word in ("SECRET", "TOKEN", "PASSWORD", "KEY", "CREDENTIAL")):
             env.pop(key)
     return env
+
+
+def auto_detect_verifier_commands(repo_path: str | Path) -> list[str]:
+    """Detect appropriate lint/typecheck/test commands for a repository."""
+    import shutil
+    import sys
+
+    root = Path(repo_path)
+    cfg = root / "project.verifier.json"
+    if cfg.is_file():
+        cmds = _load_allowed_commands(root)
+        if cmds:
+            return cmds
+
+    detected: list[str] = []
+    if (root / "pyproject.toml").is_file() or (root / "pytest.ini").is_file() or (root / "tests").is_dir():
+        if shutil.which("ruff"):
+            detected.append("ruff check .")
+        detected.append(f"{sys.executable} -m pytest -q" if (root / "tests").is_dir() else "pytest")
+
+    pkg = root / "package.json"
+    if pkg.is_file():
+        try:
+            data = json.loads(pkg.read_text(encoding="utf-8"))
+            scripts = data.get("scripts") or {}
+            if "lint" in scripts:
+                detected.append("npm run lint")
+            if (root / "tsconfig.json").is_file():
+                detected.append("npx tsc --noEmit")
+            test_script = str(scripts.get("test", ""))
+            if test_script and "no test specified" not in test_script.lower():
+                detected.append("npm test")
+        except Exception:
+            pass
+
+    return detected
+
+
+def verify_project(
+    repo_path: str | Path,
+    commands: list[str] | None = None,
+    timeout: int = _DEFAULT_TIMEOUT,
+) -> dict:
+    """Run project lint/type/test checks and return structured pass/fail diagnostics."""
+    root = Path(repo_path)
+    cmds = [c.strip() for c in (commands or auto_detect_verifier_commands(root)) if c and c.strip()]
+    if not cmds:
+        return {
+            "passed": True,
+            "skipped": True,
+            "message": "No test or lint commands detected. Create project.verifier.json or run_command directly.",
+            "results": [],
+        }
+
+    results_out: list[dict] = []
+    all_passed = True
+    for cmd in cmds:
+        try:
+            proc = subprocess.run(
+                shlex.split(cmd),
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=_safe_env(),
+            )
+            passed = proc.returncode == 0
+            tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2500:]
+            results_out.append({
+                "command": cmd,
+                "exit_code": proc.returncode,
+                "passed": passed,
+                "output_tail": tail,
+            })
+            if not passed:
+                all_passed = False
+                break
+        except subprocess.TimeoutExpired:
+            all_passed = False
+            results_out.append({
+                "command": cmd,
+                "exit_code": -1,
+                "passed": False,
+                "output_tail": f"TIMEOUT: command exceeded {timeout}s",
+            })
+            break
+        except FileNotFoundError as exc:
+            all_passed = False
+            results_out.append({
+                "command": cmd,
+                "exit_code": 127,
+                "passed": False,
+                "output_tail": f"Command not found: {exc}",
+            })
+            break
+
+    return {
+        "passed": all_passed,
+        "skipped": False,
+        "commands_run": len(results_out),
+        "results": results_out,
+    }

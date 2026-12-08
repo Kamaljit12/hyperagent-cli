@@ -119,20 +119,110 @@ def _nearest_match_hint(original: str, old_text: str) -> str:
     return ""
 
 
-def search_replace(
-    repo_path: str | Path,
-    file_path: str,
-    old_text: str,
-    new_text: str,
-    *,
-    allow_outside: bool = False,
-) -> dict:
+def _locate_unique_block(original: str, old_text: str) -> tuple[str, str]:
     """
-    Replace a unique occurrence of old_text with new_text in file_path.
-    Validates syntax with tree-sitter before writing and saves a .snap backup.
+    Locate a unique match for old_text in original.
+    Tries: (1) exact, (2) CRLF->LF normalized, (3) trailing-whitespace-trimmed lines,
+    (4) indentation-trimmed lines. Returns (matched_slice, effective_newline_style).
     """
     if not old_text:
         raise ValueError("old_text must not be empty")
+
+    count = original.count(old_text)
+    if count == 1:
+        return old_text, ""
+    if count > 1:
+        raise ValueError(
+            f"old_text matched {count} times; provide more surrounding context for a unique match"
+        )
+
+    # Pass 2: CRLF normalization
+    if "\r\n" in original or "\r\n" in old_text:
+        norm_orig = original.replace("\r\n", "\n")
+        norm_old = old_text.replace("\r\n", "\n")
+        if norm_orig.count(norm_old) == 1:
+            return norm_old, "\r\n" if "\r\n" in original else "\n"
+
+    # Pass 3 & 4: line-based trimmed fallback
+    orig_lines = original.splitlines(keepends=True)
+    old_lines = old_text.splitlines()
+    if not old_lines or len(old_lines) > len(orig_lines):
+        hint = _nearest_match_hint(original, old_text)
+        msg = "old_text not found"
+        if hint:
+            msg = f"{msg}. {hint}"
+        raise ValueError(msg)
+
+    for mode in ("rstrip", "strip"):
+        norm_target = [ln.rstrip() if mode == "rstrip" else ln.strip() for ln in old_lines]
+        if mode == "strip" and not any(norm_target):
+            continue
+        matches: list[int] = []
+        limit = len(orig_lines) - len(old_lines) + 1
+        for i in range(limit):
+            window = [
+                orig_lines[i + j].rstrip("\r\n").rstrip()
+                if mode == "rstrip"
+                else orig_lines[i + j].strip()
+                for j in range(len(old_lines))
+            ]
+            if window == norm_target:
+                matches.append(i)
+        if len(matches) == 1:
+            idx = matches[0]
+            matched_slice = "".join(orig_lines[idx : idx + len(old_lines)])
+            # Preserve trailing newline consistency if old_text did not end with newline
+            if not old_text.endswith(("\n", "\r\n")) and matched_slice.endswith(("\r\n", "\n")):
+                matched_slice = matched_slice.rstrip("\r\n")
+            return matched_slice, ""
+        if len(matches) > 1:
+            raise ValueError(
+                f"old_text matched {len(matches)} times; provide more surrounding context for a unique match"
+            )
+
+    hint = _nearest_match_hint(original, old_text)
+    msg = "old_text not found"
+    if hint:
+        msg = f"{msg}. {hint}"
+    raise ValueError(msg)
+
+
+def apply_search_replace_edits(original: str, edits: list[dict]) -> str:
+    """Apply one or more {old_text, new_text} edits sequentially in memory."""
+    if not edits:
+        raise ValueError("edits must be a non-empty list of {old_text, new_text} objects")
+    working = original
+    for idx, item in enumerate(edits):
+        old_t = str(item.get("old_text", ""))
+        new_t = str(item.get("new_text", ""))
+        try:
+            matched, eol = _locate_unique_block(working, old_t)
+        except ValueError as exc:
+            raise ValueError(f"Edit #{idx + 1}: {exc}" if len(edits) > 1 else str(exc)) from exc
+        if eol == "\r\n":
+            working = working.replace("\r\n", "\n").replace(matched, new_t.replace("\r\n", "\n"), 1).replace("\n", "\r\n")
+        elif eol == "\n":
+            working = working.replace("\r\n", "\n").replace(matched, new_t.replace("\r\n", "\n"), 1)
+        else:
+            working = working.replace(matched, new_t, 1)
+    return working
+
+
+def search_replace(
+    repo_path: str | Path,
+    file_path: str,
+    old_text: str = "",
+    new_text: str = "",
+    *,
+    edits: list[dict] | None = None,
+    allow_outside: bool = False,
+) -> dict:
+    """
+    Replace unique text block(s) in file_path.
+    Supports either single (old_text, new_text) or a batch list of edits=[{old_text, new_text}, ...].
+    Validates syntax with tree-sitter before writing and saves a .snap backup.
+    """
+    edit_list = edits if edits is not None else [{"old_text": old_text, "new_text": new_text}]
 
     if allow_outside:
         p = Path(file_path).expanduser()
@@ -143,19 +233,17 @@ def search_replace(
         raise FileNotFoundError(f"File not found: {file_path}")
 
     original = target.read_text(encoding="utf-8")
-    count = original.count(old_text)
-    if count == 0:
-        hint = _nearest_match_hint(original, old_text)
-        msg = f"old_text not found in {file_path}"
-        if hint:
-            msg = f"{msg}. {hint}"
-        raise ValueError(msg)
-    if count > 1:
-        raise ValueError(
-            f"old_text matched {count} times in {file_path}; provide more surrounding context for a unique match"
-        )
+    try:
+        new_source = apply_search_replace_edits(original, edit_list)
+    except ValueError as exc:
+        msg = str(exc)
+        if "in " not in msg:
+            msg = msg.replace("old_text not found", f"old_text not found in {file_path}").replace(
+                "provide more surrounding context",
+                f"in {file_path}; provide more surrounding context",
+            )
+        raise ValueError(msg) from exc
 
-    new_source = original.replace(old_text, new_text, 1)
     ok, err = _validate_syntax(target, new_source)
     if not ok:
         raise ValueError(err)
@@ -163,8 +251,8 @@ def search_replace(
     snap = _snapshot_path(target)
     shutil.copy2(target, snap)
     target.write_text(new_source, encoding="utf-8")
-    log.info("search_replace applied to %s", target)
-    return {"file": file_path, "bytes_written": len(new_source)}
+    log.info("search_replace applied to %s (%d edit(s))", target, len(edit_list))
+    return {"file": file_path, "edits_applied": len(edit_list), "bytes_written": len(new_source)}
 
 
 @dataclass

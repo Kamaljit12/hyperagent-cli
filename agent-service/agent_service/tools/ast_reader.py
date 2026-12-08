@@ -99,12 +99,7 @@ def _extract_symbols_python(source: str, file: str) -> list[CodeSymbol]:
     return symbols
 
 
-def _extract_symbols_ts(source: str, file: str, is_tsx: bool = False) -> list[CodeSymbol]:
-    from tree_sitter import Language, Parser
-    import tree_sitter_typescript as tst
-
-    lang_fn = tst.language_tsx if is_tsx else tst.language_typescript
-    parser = Parser(Language(lang_fn()))
+def _extract_symbols_js_like(parser, source: str, file: str) -> list[CodeSymbol]:
     tree = parser.parse(source.encode())
     symbols = []
     lines = source.splitlines()
@@ -139,6 +134,23 @@ def _extract_symbols_ts(source: str, file: str, is_tsx: bool = False) -> list[Co
     return symbols
 
 
+def _extract_symbols_ts(source: str, file: str, is_tsx: bool = False) -> list[CodeSymbol]:
+    from tree_sitter import Language, Parser
+    import tree_sitter_typescript as tst
+
+    lang_fn = tst.language_tsx if is_tsx else tst.language_typescript
+    parser = Parser(Language(lang_fn()))
+    return _extract_symbols_js_like(parser, source, file)
+
+
+def _extract_symbols_js(source: str, file: str) -> list[CodeSymbol]:
+    from tree_sitter import Language, Parser
+    import tree_sitter_javascript as tsjs
+
+    parser = Parser(Language(tsjs.language()))
+    return _extract_symbols_js_like(parser, source, file)
+
+
 def extract_symbols(file_path: str | Path) -> list[CodeSymbol]:
     """Parse a source file and return all top-level symbols with line ranges."""
     path = Path(file_path)
@@ -153,6 +165,8 @@ def extract_symbols(file_path: str | Path) -> list[CodeSymbol]:
             return _extract_symbols_python(source, str(file_path))
         elif lang in ("typescript", "tsx"):
             return _extract_symbols_ts(source, str(file_path), is_tsx=(lang == "tsx"))
+        elif lang == "javascript":
+            return _extract_symbols_js(source, str(file_path))
         else:
             return []
     except Exception as exc:
