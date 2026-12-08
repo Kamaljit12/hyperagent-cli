@@ -1,0 +1,493 @@
+"""
+Google ADK Runner, SQLite session persistence, approval pause/resume, and event translation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import logging
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from google.adk.agents import RunConfig
+from google.adk.events import Event, EventActions
+from google.adk.runners import Runner
+from google.adk.sessions import DatabaseSessionService
+from google.genai import types
+
+from ...checkpointer import _resolve_db_path
+from ...llm import RunBudget
+from ..ide import graph as _ide_graph
+from ..ide.graph import (
+    _compute_context_info,
+    _expand_inline_mentions,
+)
+from ..ide.tools_registry import ApprovalPolicy, IDEMode
+from .agents import build_adk_app
+from .llm_adapter import (
+    AdkTurnRuntime,
+    clear_runtime,
+    register_runtime,
+    request_adk_cancel,
+)
+
+log = logging.getLogger(__name__)
+
+_APP_NAME = "hyperagent"
+_USER_ID = "cli"
+_MAX_LLM_CALLS_PER_TURN = 40
+
+
+def _adk_db_url() -> str:
+    db_path = _resolve_db_path().parent / "adk_sessions.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    return f"sqlite+aiosqlite:///{db_path.as_posix()}"
+
+
+def _run_coro(coro):
+    """Run an async coroutine from sync code safely (even if a loop exists on this thread)."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _create_session_service() -> DatabaseSessionService:
+    return DatabaseSessionService(db_url=_adk_db_url())
+
+
+def _extract_event_text(event: Event) -> str:
+    if not event.content or not event.content.parts:
+        return ""
+    texts = [p.text for p in event.content.parts if getattr(p, "text", None)]
+    return "".join(texts).strip()
+
+
+def _extract_pending_confirmations(event: Event) -> list[dict[str, Any]]:
+    pending: list[dict[str, Any]] = []
+    for fc in event.get_function_calls():
+        if fc.name != "adk_request_confirmation" or not fc.id:
+            continue
+        args = fc.args or {}
+        orig_fc = args.get("originalFunctionCall") or {}
+        tool_conf = args.get("toolConfirmation") or {}
+        payload = tool_conf.get("payload")
+        if not isinstance(payload, dict):
+            payload = {
+                "id": orig_fc.get("id", ""),
+                "name": orig_fc.get("name", ""),
+                "arguments": orig_fc.get("args", {}),
+            }
+        pending.append({"confirmation_id": fc.id, "tool_call": payload})
+    return pending
+
+
+def _session_messages_for_context(session) -> list[dict[str, Any]]:
+    msgs: list[dict[str, Any]] = []
+    for ev in getattr(session, "events", []) or []:
+        text = _extract_event_text(ev)
+        if not text:
+            continue
+        role = "user" if ev.author == "user" else "assistant"
+        msgs.append({"role": role, "content": text})
+    return msgs
+
+
+async def _drive_runner(
+    *,
+    session_service: DatabaseSessionService,
+    session_id: str,
+    workspace_path: str,
+    mode: IDEMode,
+    approval_policy: ApprovalPolicy,
+    llm_profile: str,
+    allow_external_paths: bool,
+    new_message: types.Content,
+    invocation_id: Optional[str],
+    state_delta: Optional[dict[str, Any]],
+    runtime: AdkTurnRuntime,
+) -> dict[str, Any]:
+    app = build_adk_app(
+        mode=mode,
+        profile_name=llm_profile,
+        workspace_path=workspace_path,
+        session_id=session_id,
+    )
+    runner = Runner(app=app, session_service=session_service)
+
+    pending_confirmations: list[dict[str, Any]] = []
+    last_invocation_id: str = invocation_id or ""
+    root_name = app.root_agent.name
+    root_reply = ""
+    fallback_reply = ""
+
+    try:
+        async for ev in runner.run_async(
+            user_id=_USER_ID,
+            session_id=session_id,
+            invocation_id=invocation_id,
+            new_message=new_message,
+            state_delta=state_delta,
+            run_config=RunConfig(max_llm_calls=_MAX_LLM_CALLS_PER_TURN),
+        ):
+            if ev.invocation_id:
+                last_invocation_id = ev.invocation_id
+            confs = _extract_pending_confirmations(ev)
+            if confs:
+                pending_confirmations.extend(confs)
+            if ev.error_message and not runtime.error_message:
+                runtime.error_message = ev.error_message
+                if not runtime.error_status:
+                    runtime.error_status = "failed"
+            txt = _extract_event_text(ev)
+            if txt and ev.author != "user":
+                fallback_reply = txt
+                if ev.author == root_name:
+                    root_reply = txt
+    finally:
+        await runner.close()
+
+    session = await session_service.get_session(
+        app_name=_APP_NAME,
+        user_id=_USER_ID,
+        session_id=session_id,
+    )
+    state = dict(session.state) if session else {}
+
+    # Persist budget & llm_calls in session state across turns
+    updated_delta: dict[str, Any] = {
+        "budget": runtime.budget.model_dump(),
+        "llm_calls": runtime.llm_calls,
+    }
+    if pending_confirmations:
+        updated_delta["_adk_pending_approval"] = {
+            "invocation_id": last_invocation_id,
+            "confirmations": pending_confirmations,
+            "mode": mode,
+            "llm_profile": llm_profile,
+            "workspace_path": workspace_path,
+            "approval_policy": approval_policy,
+            "allow_external_paths": allow_external_paths,
+        }
+    else:
+        updated_delta["_adk_pending_approval"] = None
+
+    if session is not None:
+        await session_service.append_event(
+            session,
+            Event(
+                invocation_id=last_invocation_id or Event.new_id(),
+                author="system",
+                actions=EventActions(state_delta=updated_delta),
+            ),
+        )
+        session = await session_service.get_session(
+            app_name=_APP_NAME,
+            user_id=_USER_ID,
+            session_id=session_id,
+        )
+        state = dict(session.state) if session else state
+
+    ui_msgs = _session_messages_for_context(session) if session else []
+    ctx_info = _compute_context_info(ui_msgs, runtime.llm_calls, llm_profile, mode)
+
+    if pending_confirmations:
+        return {
+            "status": "approval_required",
+            "reply": "",
+            "changed_files": list(state.get("changed_files", [])),
+            "steps": list(state.get("steps", [])),
+            "pending_approval": {
+                "type": "approval_required",
+                "session_id": session_id,
+                "tool_calls": [c["tool_call"] for c in pending_confirmations],
+            },
+            "budget": runtime.budget.summary(),
+            "context": ctx_info,
+            "error_message": None,
+        }
+
+    status = runtime.error_status or "completed"
+    reply = root_reply or fallback_reply
+    return {
+        "status": status,
+        "reply": reply,
+        "changed_files": list(state.get("changed_files", [])),
+        "steps": list(state.get("steps", [])),
+        "pending_approval": None,
+        "budget": runtime.budget.summary(),
+        "context": ctx_info,
+        "error_message": runtime.error_message,
+    }
+
+
+async def _run_adk_turn_async(
+    session_id: str,
+    workspace_path: str,
+    prompt: str,
+    *,
+    mode: IDEMode,
+    approval_policy: ApprovalPolicy,
+    llm_profile: str,
+    context_prefix: str,
+    allow_external_paths: bool,
+    on_event: Optional[Callable[[dict], None]],
+) -> dict[str, Any]:
+    session_service = _create_session_service()
+    try:
+        session = await session_service.get_session(
+            app_name=_APP_NAME,
+            user_id=_USER_ID,
+            session_id=session_id,
+        )
+        expanded = _expand_inline_mentions(workspace_path, prompt)
+        user_content = f"{context_prefix}\n\n{expanded}".strip() if context_prefix else expanded
+
+        if session is None:
+            budget = _ide_graph._resolve_budget(llm_profile)
+            initial_state: dict[str, Any] = {
+                "session_id": session_id,
+                "workspace_path": workspace_path,
+                "mode": mode,
+                "approval_policy": approval_policy,
+                "llm_profile": llm_profile,
+                "allow_external_paths": allow_external_paths,
+                "budget": budget.model_dump(),
+                "llm_calls": [],
+                "changed_files": [],
+                "steps": [],
+            }
+            await session_service.create_session(
+                app_name=_APP_NAME,
+                user_id=_USER_ID,
+                session_id=session_id,
+                state=initial_state,
+            )
+            llm_calls: list[dict] = []
+            state_delta = None
+        else:
+            prev_state = dict(session.state)
+            raw_msgs = _session_messages_for_context(session)
+            llm_calls = list(prev_state.get("llm_calls", []))
+            ctx_info = _compute_context_info(raw_msgs, llm_calls, llm_profile, mode)
+            if ctx_info["context_pct"] >= 90 and len(raw_msgs) > 6:
+                try:
+                    from .compactor import _compact_adk_session_async
+                    await _compact_adk_session_async(session_id, llm_profile=llm_profile)
+                    refreshed = await session_service.get_session(
+                        app_name=_APP_NAME,
+                        user_id=_USER_ID,
+                        session_id=session_id,
+                    )
+                    if refreshed is not None:
+                        prev_state = dict(refreshed.state)
+                        llm_calls = list(prev_state.get("llm_calls", []))
+                except Exception as exc:
+                    log.warning("[adk:%s] Auto-compact skipped: %s", session_id, exc)
+            raw_budget = prev_state.get("budget")
+            budget = RunBudget.model_validate(raw_budget) if isinstance(raw_budget, dict) else _ide_graph._resolve_budget(llm_profile)
+            state_delta = {
+                "workspace_path": workspace_path,
+                "mode": mode,
+                "approval_policy": approval_policy,
+                "llm_profile": llm_profile,
+                "allow_external_paths": allow_external_paths,
+                "changed_files": [],
+                "_adk_pending_approval": None,
+            }
+
+        runtime = AdkTurnRuntime(
+            session_id=session_id,
+            budget=budget,
+            llm_calls=llm_calls,
+            on_event=on_event,
+        )
+        register_runtime(runtime)
+        try:
+            return await _drive_runner(
+                session_service=session_service,
+                session_id=session_id,
+                workspace_path=workspace_path,
+                mode=mode,
+                approval_policy=approval_policy,
+                llm_profile=llm_profile,
+                allow_external_paths=allow_external_paths,
+                new_message=types.Content(role="user", parts=[types.Part(text=user_content)]),
+                invocation_id=None,
+                state_delta=state_delta,
+                runtime=runtime,
+            )
+        finally:
+            clear_runtime(session_id)
+    finally:
+        await session_service.close()
+
+
+async def _resume_adk_approval_async(
+    session_id: str,
+    decision: str,
+    feedback: str,
+    on_event: Optional[Callable[[dict], None]],
+) -> dict[str, Any]:
+    session_service = _create_session_service()
+    try:
+        session = await session_service.get_session(
+            app_name=_APP_NAME,
+            user_id=_USER_ID,
+            session_id=session_id,
+        )
+        if session is None:
+            return {"status": "failed", "reply": "", "error_message": f"Session '{session_id}' not found."}
+
+        state = dict(session.state)
+        pending = state.get("_adk_pending_approval")
+        if not pending or not pending.get("confirmations"):
+            return {"status": "failed", "reply": "", "error_message": "No pending tool approval for this session."}
+
+        raw_budget = state.get("budget")
+        llm_profile = str(pending.get("llm_profile") or state.get("llm_profile") or "default")
+        budget = RunBudget.model_validate(raw_budget) if isinstance(raw_budget, dict) else _ide_graph._resolve_budget(llm_profile)
+        runtime = AdkTurnRuntime(
+            session_id=session_id,
+            budget=budget,
+            llm_calls=list(state.get("llm_calls", [])),
+            on_event=on_event,
+        )
+        confirmed = decision == "approve"
+        resp_parts = [
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id=conf["confirmation_id"],
+                    name="adk_request_confirmation",
+                    response={
+                        "confirmed": confirmed,
+                        "payload": {"decision": decision, "feedback": feedback},
+                    },
+                )
+            )
+            for conf in pending["confirmations"]
+        ]
+
+        register_runtime(runtime)
+        try:
+            return await _drive_runner(
+                session_service=session_service,
+                session_id=session_id,
+                workspace_path=str(pending.get("workspace_path") or state.get("workspace_path", "")),
+                mode=pending.get("mode", state.get("mode", "agent")),
+                approval_policy=pending.get("approval_policy", state.get("approval_policy", "safe")),
+                llm_profile=llm_profile,
+                allow_external_paths=bool(pending.get("allow_external_paths", state.get("allow_external_paths", False))),
+                new_message=types.Content(role="user", parts=resp_parts),
+                invocation_id=pending.get("invocation_id"),
+                state_delta={"_adk_pending_approval": None},
+                runtime=runtime,
+            )
+        finally:
+            clear_runtime(session_id)
+    finally:
+        await session_service.close()
+
+
+async def _get_adk_session_info_async(session_id: str, llm_profile: str) -> dict[str, Any]:
+    session_service = _create_session_service()
+    try:
+        session = await session_service.get_session(
+            app_name=_APP_NAME,
+            user_id=_USER_ID,
+            session_id=session_id,
+        )
+        if session is None:
+            return {
+                "messages": [],
+                "steps": [],
+                "budget": None,
+                "context": _compute_context_info([], [], llm_profile),
+            }
+        state = dict(session.state)
+        raw_msgs = _session_messages_for_context(session)
+        ui_msgs = [
+            {"id": f"hist-{idx}", "role": m["role"], "content": m["content"]}
+            for idx, m in enumerate(raw_msgs)
+        ]
+        raw_budget = state.get("budget")
+        budget = RunBudget.model_validate(raw_budget) if isinstance(raw_budget, dict) else None
+        ctx = _compute_context_info(
+            raw_msgs,
+            state.get("llm_calls", []),
+            str(state.get("llm_profile", llm_profile)),
+            state.get("mode", "agent"),
+        )
+        return {
+            "messages": ui_msgs,
+            "steps": list(state.get("steps", [])),
+            "budget": budget.summary() if budget else None,
+            "context": ctx,
+        }
+    finally:
+        await session_service.close()
+
+
+async def _delete_adk_session_async(session_id: str) -> None:
+    session_service = _create_session_service()
+    try:
+        await session_service.delete_session(
+            app_name=_APP_NAME,
+            user_id=_USER_ID,
+            session_id=session_id,
+        )
+    except Exception:
+        pass
+    finally:
+        await session_service.close()
+
+
+def run_adk_turn(
+    session_id: str,
+    workspace_path: str,
+    prompt: str,
+    *,
+    mode: IDEMode = "agent",
+    approval_policy: ApprovalPolicy = "safe",
+    llm_profile: str = "default",
+    context_prefix: str = "",
+    allow_external_paths: bool = False,
+    on_event: Optional[Callable[[dict], None]] = None,
+) -> dict[str, Any]:
+    """Run one interactive user turn using the Google ADK orchestrator."""
+    return _run_coro(
+        _run_adk_turn_async(
+            session_id,
+            workspace_path,
+            prompt,
+            mode=mode,
+            approval_policy=approval_policy,
+            llm_profile=llm_profile,
+            context_prefix=context_prefix,
+            allow_external_paths=allow_external_paths,
+            on_event=on_event,
+        )
+    )
+
+
+def resume_adk_approval(
+    session_id: str,
+    decision: str,
+    feedback: str = "",
+    on_event: Optional[Callable[[dict], None]] = None,
+) -> dict[str, Any]:
+    """Resume a paused ADK turn after user approves or rejects pending tool calls."""
+    return _run_coro(_resume_adk_approval_async(session_id, decision, feedback, on_event))
+
+
+def get_adk_session_info(session_id: str, llm_profile: str = "default") -> dict[str, Any]:
+    """Return UI-safe message history, steps, budget, and context stats for an ADK session."""
+    return _run_coro(_get_adk_session_info_async(session_id, llm_profile))
+
+
+def delete_adk_session(session_id: str) -> None:
+    """Delete persisted ADK session state for a cleared conversation."""
+    _run_coro(_delete_adk_session_async(session_id))

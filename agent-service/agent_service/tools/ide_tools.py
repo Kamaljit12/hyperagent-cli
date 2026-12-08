@@ -2,6 +2,7 @@
 Interactive IDE tools: safe_repo_path, list_files, search_replace, and run_command.
 """
 
+import difflib
 import logging
 import os
 import shlex
@@ -96,6 +97,28 @@ def list_files(
     return entries
 
 
+def _nearest_match_hint(original: str, old_text: str) -> str:
+    """Return a concise hint showing the closest matching line(s) when old_text is missing."""
+    target_lines = [ln.strip() for ln in old_text.splitlines() if ln.strip()]
+    if not target_lines:
+        return ""
+    file_lines = original.splitlines()
+    if not file_lines:
+        return ""
+    anchor = target_lines[0]
+    matches = difflib.get_close_matches(anchor, [ln.strip() for ln in file_lines], n=1, cutoff=0.55)
+    if not matches:
+        return ""
+    best = matches[0]
+    for idx, ln in enumerate(file_lines, 1):
+        if ln.strip() == best:
+            lo = max(0, idx - 2)
+            hi = min(len(file_lines), idx + 3)
+            snippet = "\n".join(f"{i + 1}: {file_lines[i]}" for i in range(lo, hi))
+            return f"Closest match near line {idx}:\n{snippet}"
+    return ""
+
+
 def search_replace(
     repo_path: str | Path,
     file_path: str,
@@ -122,7 +145,11 @@ def search_replace(
     original = target.read_text(encoding="utf-8")
     count = original.count(old_text)
     if count == 0:
-        raise ValueError(f"old_text not found in {file_path}")
+        hint = _nearest_match_hint(original, old_text)
+        msg = f"old_text not found in {file_path}"
+        if hint:
+            msg = f"{msg}. {hint}"
+        raise ValueError(msg)
     if count > 1:
         raise ValueError(
             f"old_text matched {count} times in {file_path}; provide more surrounding context for a unique match"

@@ -317,19 +317,20 @@ def _resolve_target_path(workspace_path: str, raw_path: str, allow_outside: bool
 
 
 def is_outside_workspace(workspace_path: str, tool_name: str, args: dict) -> str | None:
-    """Return the resolved path string if the tool targets a path outside workspace_path, else None."""
-    raw = args.get("file_path") or args.get("sub_path")
-    if not raw:
-        return None
+    """Return the first resolved path outside workspace_path across tool path args, else None."""
     root = Path(workspace_path).resolve()
-    p = Path(raw).expanduser()
-    resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
-    if not p.is_absolute() and not resolved.exists():
-        home_candidate = (Path.home() / raw).resolve()
-        if home_candidate.exists():
-            resolved = home_candidate
-    if not resolved.is_relative_to(root):
-        return str(resolved)
+    for key in ("file_path", "sub_path", "dir_path", "source_path", "dest_path"):
+        raw = args.get(key)
+        if not raw or not isinstance(raw, str):
+            continue
+        p = Path(raw).expanduser()
+        resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
+        if not p.is_absolute() and not resolved.exists():
+            home_candidate = (Path.home() / raw).resolve()
+            if home_candidate.exists():
+                resolved = home_candidate
+        if not resolved.is_relative_to(root):
+            return str(resolved)
     return None
 
 
@@ -498,10 +499,22 @@ def execute_ide_tool(
 
         if tool_name == "read_file_lines":
             fp = _resolve_target_path(workspace_path, args["file_path"], allow_external_paths)
-            start = int(args.get("start_line", 1))
+            if not fp.exists():
+                raise FileNotFoundError(f"File not found: {args['file_path']}")
+            start = max(1, int(args.get("start_line", 1)))
             end = min(int(args.get("end_line", 200)), start + 300)
-            content = read_lines(fp, start, end)
-            return json.dumps({"file": args["file_path"], "start_line": start, "end_line": end, "content": content}), changed_files
+            all_lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+            total_lines = len(all_lines)
+            slice_lines = all_lines[start - 1 : end]
+            content = "\n".join(slice_lines)
+            return json.dumps({
+                "file": args["file_path"],
+                "start_line": start,
+                "end_line": min(end, total_lines),
+                "total_lines": total_lines,
+                "truncated": total_lines > end,
+                "content": content,
+            }), changed_files
 
         if tool_name == "get_file_symbols":
             fp = _resolve_target_path(workspace_path, args["file_path"], allow_external_paths)

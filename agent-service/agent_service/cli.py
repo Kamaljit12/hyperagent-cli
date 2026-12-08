@@ -23,8 +23,14 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 import git
 import httpx
 
-from .agents.ide import compact_ide_session, get_ide_session_info, resume_ide_approval, run_ide_turn
-from .checkpointer import delete_checkpoint
+from .agents.ide import (
+    compact_ide_session,
+    delete_ide_session,
+    get_ide_session_info,
+    resume_ide_approval,
+    run_ide_turn,
+)
+from .config import settings
 from .llm.profile_store import (
     BudgetConfig,
     LLMProfile,
@@ -177,7 +183,7 @@ def configure_model_interactive(profile_name: str = "default") -> LLMProfile:
     return saved
 
 
-def _print_banner(workspace_path: str, active_model: str, mode: str, policy: str) -> None:
+def _print_banner(workspace_path: str, active_model: str, mode: str, policy: str, engine: str = "adk") -> None:
     branch = "detached"
     try:
         branch = git.Repo(workspace_path).active_branch.name
@@ -191,7 +197,7 @@ def _print_banner(workspace_path: str, active_model: str, mode: str, policy: str
         grid.add_column()
         grid.add_row("Workspace", f"[bold white]{workspace_path}[/bold white] [dim]({branch})[/dim]")
         grid.add_row("Model", f"[cyan]{active_model}[/cyan]")
-        grid.add_row("Mode", f"[yellow]{mode}[/yellow] [dim]·[/dim] [dim]policy:[/dim] [yellow]{policy}[/yellow]")
+        grid.add_row("Mode", f"[yellow]{mode}[/yellow] [dim]·[/dim] [dim]policy:[/dim] [yellow]{policy}[/yellow] [dim]·[/dim] [dim]engine:[/dim] [cyan]{engine}[/cyan]")
 
         from rich.console import Group
 
@@ -214,7 +220,7 @@ def _print_banner(workspace_path: str, active_model: str, mode: str, policy: str
     else:
         print(
             f"\nHyper Agent ({workspace_path} | {branch})\n"
-            f"Model: {active_model} | Mode: {mode} | Policy: {policy}\n"
+            f"Model: {active_model} | Mode: {mode} | Policy: {policy} | Engine: {engine}\n"
             f"@file attach | /model switch | /help commands\n"
         )
 
@@ -377,6 +383,15 @@ class _StreamDisplay:
         elif etype == "llm_end":
             self._stop_status()
             self._stop_live()
+        elif etype == "agent_delegate":
+            self._stop_status()
+            self._stop_live()
+            target_agent = str(ev.get("agent", "")).capitalize()
+            if console:
+                console.print(f"  [magenta]▸[/magenta] [dim]Delegating to[/dim] [bold magenta]{target_agent}[/bold magenta]")
+            else:
+                print(f"  ▸ Delegating to {target_agent}")
+            self._start_status(f"{target_agent} working...")
         elif etype == "tool_start":
             self._stop_status()
             self._stop_live()
@@ -386,10 +401,18 @@ class _StreamDisplay:
                 return
             label = _TOOL_LABELS.get(name, name)
             color = _TOOL_COLORS.get(name, "cyan")
+            agent_name = ev.get("agent", "")
+            agent_prefix = (
+                f"[dim][{agent_name}][/dim] "
+                if agent_name and agent_name not in ("hyper_orchestrator",)
+                else ""
+            )
             summary = (
                 args.get("query")
                 or args.get("url")
                 or args.get("file_path")
+                or args.get("dir_path")
+                or args.get("source_path")
                 or args.get("pattern")
                 or args.get("command")
                 or args.get("sub_path")
@@ -397,9 +420,10 @@ class _StreamDisplay:
                 or ""
             )
             if console:
-                console.print(f"  [{color}]●[/{color}] [bold white]{label}[/bold white][dim]({summary})[/dim]")
+                console.print(f"  {agent_prefix}[{color}]●[/{color}] [bold white]{label}[/bold white][dim]({summary})[/dim]")
             else:
-                print(f"  ● {label}({summary})")
+                plain_prefix = f"[{agent_name}] " if agent_prefix else ""
+                print(f"  {plain_prefix}● {label}({summary})")
             self._start_status(f"Running {label}...")
         elif etype == "tool_end":
             self._stop_status()
@@ -498,6 +522,7 @@ def main() -> None:
     parser.add_argument("--api-key", default="", help="Override API key")
     parser.add_argument("--mode", default="agent", choices=["ask", "edit", "agent"])
     parser.add_argument("--policy", default="safe", choices=["safe", "auto_edit", "full_auto"])
+    parser.add_argument("--engine", default=None, choices=["adk", "langgraph"], help="Orchestrator engine (default: adk)")
     parser.add_argument("--setup", action="store_true", help="Run interactive provider/model setup on startup")
     args = parser.parse_args()
 
@@ -540,12 +565,13 @@ def main() -> None:
     session_title = Path(workspace_path).name or session_id
     mode = args.mode
     policy = args.policy
+    engine = args.engine or settings.ide_engine or "adk"
     last_budget: dict | None = None
     last_reply: str = ""
     prof = get_profile(profile_name)
     active_model = prof.roles["CODER"].litellm_model() if prof and "CODER" in prof.roles else "unknown"
 
-    _print_banner(workspace_path, active_model, mode, policy)
+    _print_banner(workspace_path, active_model, mode, policy, engine=engine)
 
     ptk_session = None
     if _HAS_PTK:
@@ -762,7 +788,7 @@ def main() -> None:
                     )
                 continue
             if cmd == "/clear":
-                delete_checkpoint(f"ide-{session_id}")
+                delete_ide_session(session_id)
                 session_id = uuid.uuid4().hex[:10]
                 last_budget = None
                 last_reply = ""
@@ -782,6 +808,7 @@ def main() -> None:
             llm_profile=profile_name,
             allow_external_paths=True,
             on_event=display.on_event,
+            engine=engine,
         )
         result = _handle_approval(session_id, workspace_path, result, display)
 

@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     repo_cache_dir: str = "/repo-cache"
 
     # ── IDE Sandbox & Production Hardening ─────────────────────────────────────
+    ide_engine: str = "adk"                         # "adk" | "langgraph"
     sandbox_mode: str = "local"                     # "local" | "docker"
     sandbox_image: str = "hyperagent-sandbox:latest"
     sandbox_runtime: str = ""                       # e.g. "runsc" for gVisor on Linux

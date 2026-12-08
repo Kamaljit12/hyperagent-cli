@@ -68,7 +68,7 @@ def replace_lines(
 
 
 def create_file(file_path: str | Path, content: str) -> None:
-    """Create a new file, validating syntax if applicable."""
+    """Create or overwrite a file, saving a .snap backup if it already exists and validating syntax."""
     path = Path(file_path)
 
     ok, err = _validate_syntax(path, content)
@@ -76,6 +76,9 @@ def create_file(file_path: str | Path, content: str) -> None:
         raise ValueError(err)
 
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        snap = _snapshot_path(path)
+        shutil.copy2(path, snap)
     path.write_text(content, encoding="utf-8")
     log.info("Created %s (%d bytes)", path, len(content))
 

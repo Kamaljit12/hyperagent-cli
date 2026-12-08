@@ -38,6 +38,7 @@ dependencies = [
     # Terminal CLI (Hyper Agent)
     "rich>=13.0.0",
     "prompt-toolkit>=3.0.0",
+    "google-adk>=1.0.0",
 ]
 
 [project.optional-dependencies]

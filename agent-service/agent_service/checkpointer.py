@@ -16,6 +16,7 @@ Checkpoints are deleted:
 import logging
 import os
 import sqlite3
+import tempfile
 from pathlib import Path
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -27,8 +28,13 @@ log = logging.getLogger(__name__)
 
 def _resolve_db_path() -> Path:
     base = Path(settings.workspace_base_dir)
-    if os.name == "nt" and settings.workspace_base_dir == "/workspaces":
-        base = Path.home() / ".hyperagent"
+    if settings.workspace_base_dir == "/workspaces" and (os.name == "nt" or not os.access("/workspaces", os.W_OK)):
+        home_base = Path.home() / ".hyperagent"
+        try:
+            home_base.mkdir(parents=True, exist_ok=True)
+            base = home_base
+        except OSError:
+            base = Path(tempfile.gettempdir()) / "hyperagent"
     return base / "checkpoints" / "agent_checkpoints.db"
 
 
