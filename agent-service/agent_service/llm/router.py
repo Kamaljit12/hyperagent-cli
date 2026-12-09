@@ -38,7 +38,7 @@ from .profile_store import LLMProfile, RoleConfig, get_or_fallback
 
 log = logging.getLogger(__name__)
 
-Role = Literal["ARCHITECT", "CODER", "SELF_CORRECT", "EMBEDDER"]
+Role = Literal["ARCHITECT", "CODER", "SELF_CORRECT", "EMBEDDER", "VISION"]
 
 
 def _running_in_docker() -> bool:

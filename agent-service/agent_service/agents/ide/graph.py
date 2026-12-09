@@ -593,6 +593,14 @@ def run_ide_turn(
     existing = _ide_graph.get_state(config)
 
     expanded_prompt, all_images = _extract_mentions_and_images(workspace_path, prompt, images)
+    if all_images:
+        from ...llm.vision import describe_images_if_needed
+
+        vision_note, all_images = describe_images_if_needed(
+            all_images, llm_profile, prompt, on_event=on_event
+        )
+        if vision_note:
+            expanded_prompt = f"{expanded_prompt}\n\n{vision_note}".strip()
     user_text = f"{context_prefix}\n\n{expanded_prompt}".strip() if context_prefix else expanded_prompt
     if all_images:
         user_content: str | list[dict] = [

@@ -21,11 +21,25 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
 
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+
+def _quiet_interrupt_hook(exc_type, exc_value, exc_tb) -> None:
+    if issubclass(exc_type, (KeyboardInterrupt, EOFError)):
+        try:
+            print("\nCancelled. Bye!", flush=True)
+        except BaseException:
+            pass
+        return
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _quiet_interrupt_hook
 
 import git
 import httpx
@@ -87,6 +101,7 @@ _PROVIDERS = ["ollama_chat", "ollama_cloud", "gemini", "openai", "anthropic", "g
 _SLASH_COMMANDS = [
     "/init",
     "/model",
+    "/vision",
     "/mode",
     "/policy",
     "/session",
@@ -167,6 +182,7 @@ def configure_model_interactive(profile_name: str = "default") -> LLMProfile:
     api_base = ""
     api_key = ""
     model = ""
+    models: list[str] = []
 
     if provider in ("ollama", "ollama_chat"):
         provider = "ollama_chat"
@@ -176,31 +192,44 @@ def configure_model_interactive(profile_name: str = "default") -> LLMProfile:
             _print("\nInstalled Ollama models:", style="bold")
             for i, m in enumerate(models, 1):
                 print(f"  {i}. {m}")
-            m_choice = input("Select model [number or name, default=1]: ").strip() or "1"
+            m_choice = input("Select Coding (CODER) model [number or name, default=1]: ").strip() or "1"
             if m_choice.isdigit() and 1 <= int(m_choice) <= len(models):
                 model = models[int(m_choice) - 1]
             else:
                 model = m_choice
         else:
             _print(f"(Could not list models from {api_base}; enter model name manually)", style="yellow")
-            model = input("Model ID (e.g. qwen2.5-coder:latest): ").strip()
+            model = input("Coding (CODER) Model ID (e.g. qwen2.5-coder:latest): ").strip()
     elif provider == "ollama_cloud":
         provider = "ollama_chat"
         api_base = "https://ollama.com"
-        model = input("Model ID for ollama_cloud (e.g. qwen3-coder:480b-cloud): ").strip()
+        model = input("Coding (CODER) Model ID for ollama_cloud (e.g. qwen3-coder:480b-cloud): ").strip()
         api_key = getpass.getpass("API Key for ollama_cloud (hidden): ").strip()
     else:
-        model = input(f"Model ID for {provider} (e.g. gpt-4.1, gemini-2.5-pro): ").strip()
+        model = input(f"Coding (CODER) Model ID for {provider} (e.g. gpt-4.1, gemini-2.5-pro): ").strip()
         api_key = getpass.getpass(f"API Key for {provider} (hidden): ").strip()
 
     role_cfg = RoleConfig(provider=provider, model=model, api_key=api_key, api_base=api_base)
-    roles = {"ARCHITECT": role_cfg, "CODER": role_cfg, "SELF_CORRECT": role_cfg}
-    same_roles = input("Use same model for Planner (ARCHITECT) and Verifier (SELF_CORRECT)? [Y/n]: ").strip().lower()
-    if same_roles in ("n", "no"):
-        arch_model = input(f"Planner (ARCHITECT) model ID [{model}]: ").strip() or model
-        ver_model = input(f"Verifier (SELF_CORRECT) model ID [{model}]: ").strip() or model
-        roles["ARCHITECT"] = RoleConfig(provider=provider, model=arch_model, api_key=api_key, api_base=api_base)
-        roles["SELF_CORRECT"] = RoleConfig(provider=provider, model=ver_model, api_key=api_key, api_base=api_base)
+    roles: dict[str, RoleConfig] = {"ARCHITECT": role_cfg, "CODER": role_cfg, "SELF_CORRECT": role_cfg}
+
+    def _resolve_pick(raw: str, default_val: str) -> str:
+        val = raw.strip() or default_val
+        if models and val.isdigit() and 1 <= int(val) <= len(models):
+            return models[int(val) - 1]
+        return val
+
+    arch_raw = input(f"Planner (ARCHITECT) model [number or ID, Enter={model}]: ")
+    ver_raw = input(f"Verifier (SELF_CORRECT) model [number or ID, Enter={model}]: ")
+    arch_model = _resolve_pick(arch_raw, model)
+    ver_model = _resolve_pick(ver_raw, model)
+    roles["ARCHITECT"] = RoleConfig(provider=provider, model=arch_model, api_key=api_key, api_base=api_base)
+    roles["SELF_CORRECT"] = RoleConfig(provider=provider, model=ver_model, api_key=api_key, api_base=api_base)
+
+    vis_raw = input("Vision (VISION) model [number or ID, Enter=auto]: ").strip()
+    if vis_raw and vis_raw.lower() != "auto":
+        vis_model = _resolve_pick(vis_raw, "")
+        if vis_model:
+            roles["VISION"] = RoleConfig(provider=provider, model=vis_model, api_key=api_key, api_base=api_base)
 
     profile = LLMProfile(
         profile=profile_name,
@@ -208,49 +237,95 @@ def configure_model_interactive(profile_name: str = "default") -> LLMProfile:
         budget=BudgetConfig(),
     )
     saved = save_profile(profile)
-    _print(f"Saved profile '{profile_name}' ({provider}/{model}).\n", style="green")
+    vis_summary = roles["VISION"].litellm_model() if "VISION" in roles else "auto"
+    _print(
+        f"Saved profile '{profile_name}' — "
+        f"Coder: {roles['CODER'].litellm_model()} · "
+        f"Planner: {roles['ARCHITECT'].litellm_model()} · "
+        f"Verifier: {roles['SELF_CORRECT'].litellm_model()} · "
+        f"Vision: {vis_summary}\n",
+        style="green",
+    )
     return saved
 
 
-def _print_banner(workspace_path: str, active_model: str, mode: str, policy: str, engine: str = "adk") -> None:
+_LOGO_LINES = [
+    ("█ █ █▄█ █▀█ █▀▀ █▀█   ▄▀█ █▀▀ █▀▀ █▄ █ ▀█▀", "bold bright_cyan"),
+    ("█▀█  █  █▀▀ █▀▀ █▀▄   █▀█ █ █ █▀▀ █ ▀█  █ ", "bold cyan"),
+    ("▀ ▀  ▀  ▀   ▀▀▀ ▀ ▀   ▀ ▀ ▀▀▀ ▀▀▀ ▀  ▀  ▀ ", "bold bright_blue"),
+]
+
+
+def _print_banner(
+    workspace_path: str,
+    active_model: str,
+    mode: str,
+    policy: str,
+    engine: str = "adk",
+    roles: Optional[dict] = None,
+) -> None:
     branch = "detached"
     try:
         branch = git.Repo(workspace_path).active_branch.name
     except Exception:
         pass
 
+    coder_m = roles["CODER"].litellm_model() if roles and "CODER" in roles else active_model
+    arch_m = roles["ARCHITECT"].litellm_model() if roles and "ARCHITECT" in roles else coder_m
+    ver_m = roles["SELF_CORRECT"].litellm_model() if roles and "SELF_CORRECT" in roles else coder_m
+    vis_m = roles["VISION"].litellm_model() if roles and "VISION" in roles else "auto"
+
     if console:
+        from rich.console import Group
+
         ws_name = Path(workspace_path).name or workspace_path
         grid = Table.grid(padding=(0, 2))
         grid.add_column(style="dim", no_wrap=True)
         grid.add_column()
         grid.add_row("Workspace", f"[bold white]{workspace_path}[/bold white] [dim]({branch})[/dim]")
-        grid.add_row("Model", f"[cyan]{active_model}[/cyan]")
+        grid.add_row("Coder", f"[cyan]{coder_m}[/cyan]")
+        if arch_m != coder_m or ver_m != coder_m:
+            grid.add_row("Planner", f"[cyan]{arch_m}[/cyan]  [dim]·  Verifier:[/dim] [cyan]{ver_m}[/cyan]")
+        else:
+            grid.add_row("Planner / Verifier", f"[dim]same ({coder_m})[/dim]")
+        grid.add_row("Vision", f"[blue]{vis_m}[/blue]")
         grid.add_row("Mode", f"[yellow]{mode}[/yellow] [dim]·[/dim] [dim]policy:[/dim] [yellow]{policy}[/yellow] [dim]·[/dim] [dim]engine:[/dim] [cyan]{engine}[/cyan]")
 
-        from rich.console import Group
-
-        content = Group(
-            f"[bold white]✻ Welcome to Hyper Agent[/bold white]  [green]● ready[/green]\n",
-            grid,
-            "\n[dim]Tips: @file: / @dir: attach · Alt+V or /paste screenshot · /files tree · /model switch · /help[/dim]",
-        )
-        console.print(
-            Panel(
-                content,
+        def _make_panel(revealed_rows: int, show_details: bool) -> Panel:
+            logo_txt = Text()
+            for idx, (ln, st) in enumerate(_LOGO_LINES):
+                if idx > 0:
+                    logo_txt.append("\n")
+                logo_txt.append(ln if idx < revealed_rows else " " * len(ln), style=st)
+            parts: list[object] = [logo_txt]
+            if show_details:
+                parts.append(Text.from_markup("\n[green]● ready[/green]\n"))
+                parts.append(grid)
+                parts.append(Text.from_markup("\n[dim]Tips: @file: / @dir: attach · Alt+V or /paste screenshot · /vision · /model · /help[/dim]"))
+            return Panel(
+                Group(*parts),
                 title=f"[bold cyan]Hyper Agent[/bold cyan] [dim]· {ws_name}[/dim]",
                 border_style="bright_black",
                 box=box.ROUNDED,
                 padding=(1, 2),
                 expand=False,
             )
-        )
+
+        if console.is_terminal:
+            with Live(_make_panel(1, False), console=console, refresh_per_second=20) as live:
+                for step in (1, 2, 3):
+                    live.update(_make_panel(step, False))
+                    time.sleep(0.06)
+                live.update(_make_panel(3, True))
+        else:
+            console.print(_make_panel(3, True))
         console.print()
     else:
         print(
-            f"\nHyper Agent ({workspace_path} | {branch})\n"
-            f"Model: {active_model} | Mode: {mode} | Policy: {policy} | Engine: {engine}\n"
-            f"@file attach | /model switch | /help commands\n"
+            f"\nHYPER AGENT ({workspace_path} | {branch})\n"
+            f"Coder: {coder_m} | Planner: {arch_m} | Verifier: {ver_m} | Vision: {vis_m}\n"
+            f"Mode: {mode} | Policy: {policy} | Engine: {engine}\n"
+            f"@file: / @dir: attach | /paste screenshot | /model switch | /help commands\n"
         )
 
 
@@ -262,6 +337,7 @@ def _print_help() -> None:
         cmds = [
             ("/init", "Generate HYPERAGENT.md project context file"),
             ("/model", "Configure provider, model, API key, or Ollama base URL"),
+            ("/vision", "Configure optional vision helper model for images (default: auto)"),
             ("/mode [ask|plan|edit|agent]", "Show or switch agent mode"),
             ("/policy [safe|auto_edit|full_auto]", "Show or switch approval policy"),
             ("/session, /status", "Show current session, model, and context status"),
@@ -791,6 +867,7 @@ _TOOL_LABELS = {
     "git_diff": "GitDiff",
     "web_search": "WebSearch",
     "web_fetch": "WebFetch",
+    "vision": "Vision",
     "update_steps": "Plan",
 }
 
@@ -807,6 +884,7 @@ _TOOL_COLORS = {
     "get_repo_outline": "cyan",
     "web_search": "blue",
     "web_fetch": "blue",
+    "vision": "blue",
     "search_replace": "yellow",
     "replace_lines": "yellow",
     "write_file": "yellow",
@@ -930,6 +1008,7 @@ class _StreamDisplay:
             summary = (
                 args.get("query")
                 or args.get("url")
+                or args.get("model")
                 or args.get("file_path")
                 or (", ".join(str(p) for p in file_paths_arg[:3]) + (f" (+{len(file_paths_arg)-3})" if len(file_paths_arg) > 3 else "") if isinstance(file_paths_arg, list) and file_paths_arg else "")
                 or args.get("dir_path")
@@ -1527,7 +1606,7 @@ if _HAS_PTK:
                 pass
 
 
-def main() -> None:
+def _run_cli() -> None:
     _configure_cli_logging()
     parser = argparse.ArgumentParser(description="Hyper Agent — interactive terminal coding agent")
     parser.add_argument("--path", default=".", help="Workspace directory (default: current directory)")
@@ -1547,37 +1626,44 @@ def main() -> None:
     workspace_path = str(Path(args.path).resolve())
     profile_name = args.profile
 
-    if args.provider and args.model:
-        provider = "ollama_chat" if args.provider == "ollama" else args.provider
-        role_cfg = RoleConfig(
-            provider=provider,
-            model=args.model,
-            api_key=args.api_key,
-            api_base=args.base_url,
-        )
-        save_profile(
-            LLMProfile(
-                profile=profile_name,
-                roles={"ARCHITECT": role_cfg, "CODER": role_cfg, "SELF_CORRECT": role_cfg},
-                budget=BudgetConfig(),
+    try:
+        if args.provider and args.model:
+            provider = "ollama_chat" if args.provider == "ollama" else args.provider
+            role_cfg = RoleConfig(
+                provider=provider,
+                model=args.model,
+                api_key=args.api_key,
+                api_base=args.base_url,
             )
-        )
-    elif args.setup:
-        configure_model_interactive(profile_name)
-    else:
-        existing_prof = get_profile(profile_name)
-        if existing_prof is None:
+            save_profile(
+                LLMProfile(
+                    profile=profile_name,
+                    roles={"ARCHITECT": role_cfg, "CODER": role_cfg, "SELF_CORRECT": role_cfg},
+                    budget=BudgetConfig(),
+                )
+            )
+        elif args.setup:
             configure_model_interactive(profile_name)
         else:
-            saved_model = (
-                existing_prof.roles["CODER"].litellm_model()
-                if "CODER" in existing_prof.roles
-                else "unknown"
-            )
-            _print(f"Saved config ({profile_name}): {saved_model}", style="cyan")
-            ans = input("Press [Enter] to continue, or type [c] to configure provider/model: ").strip().lower()
-            if ans in ("c", "config", "configure"):
+            existing_prof = get_profile(profile_name)
+            if existing_prof is None:
                 configure_model_interactive(profile_name)
+            else:
+                saved_model = (
+                    existing_prof.roles["CODER"].litellm_model()
+                    if "CODER" in existing_prof.roles
+                    else "unknown"
+                )
+                _print(f"Saved config ({profile_name}): {saved_model}", style="cyan")
+                ans = input("Press [Enter] to continue, or type [c] to configure provider/model: ").strip().lower()
+                if ans in ("c", "config", "configure"):
+                    configure_model_interactive(profile_name)
+    except (KeyboardInterrupt, EOFError):
+        try:
+            print("\nBye!", flush=True)
+        except BaseException:
+            pass
+        return
 
     session_id = uuid.uuid4().hex[:10]
     session_title = Path(workspace_path).name or session_id
@@ -1616,7 +1702,7 @@ def main() -> None:
     prof = get_profile(profile_name)
     active_model = prof.roles["CODER"].litellm_model() if prof and "CODER" in prof.roles else "unknown"
 
-    _print_banner(workspace_path, active_model, mode, policy, engine=engine)
+    _print_banner(workspace_path, active_model, mode, policy, engine=engine, roles=prof.roles if prof else None)
 
     ptk_session = None
     if _HAS_PTK:
@@ -1695,9 +1781,67 @@ def main() -> None:
                 _init_project_doc(workspace_path)
                 continue
             if cmd == "/model":
-                prof = configure_model_interactive(profile_name)
-                active_model = prof.roles["CODER"].litellm_model()
-                _print(f"Active model: {active_model}\n", style="green")
+                try:
+                    prof = configure_model_interactive(profile_name)
+                    active_model = prof.roles["CODER"].litellm_model()
+                    _print(f"Active model: {active_model}\n", style="green")
+                except (KeyboardInterrupt, EOFError):
+                    print("\nCancelled.")
+                continue
+            if cmd == "/vision":
+                try:
+                    from .llm.vision import detect_local_ollama_vision_models, resolve_vision_role_config
+
+                    cur_prof = get_profile(profile_name)
+                    explicit_v = cur_prof.roles.get("VISION") if cur_prof else None
+                    resolved_v = resolve_vision_role_config(profile_name)
+                    if explicit_v:
+                        _print(f"Current VISION override: {explicit_v.litellm_model()}", style="cyan")
+                    elif resolved_v:
+                        _print(f"Current VISION mode: auto (detected {resolved_v.litellm_model()})", style="cyan")
+                    else:
+                        _print("Current VISION mode: auto (no local Ollama vision model detected)", style="yellow")
+
+                    local_v = detect_local_ollama_vision_models()
+                    if local_v:
+                        _print("\nLocal Ollama vision models:", style="bold")
+                        for i, vm in enumerate(local_v, 1):
+                            print(f"  {i}. ollama_chat/{vm}")
+                    print("  a. auto (auto-detect local Ollama vision model)")
+                    print("  c. custom (enter provider, model ID, API key)")
+                    v_pick = input("Select vision option [number, a, c, or Enter to cancel]: ").strip()
+                    if not v_pick:
+                        continue
+                    if cur_prof is None:
+                        _print("Configure a main profile with /model first.\n", style="yellow")
+                        continue
+                    if v_pick.lower() == "a":
+                        cur_prof.roles.pop("VISION", None)
+                        save_profile(cur_prof)
+                        _print("VISION set to auto.\n", style="green")
+                    elif v_pick.isdigit() and 1 <= int(v_pick) <= len(local_v):
+                        chosen_vm = local_v[int(v_pick) - 1]
+                        cur_prof.roles["VISION"] = RoleConfig(
+                            provider="ollama_chat", model=chosen_vm, api_base="http://localhost:11434"
+                        )
+                        save_profile(cur_prof)
+                        _print(f"Saved VISION helper: ollama_chat/{chosen_vm}\n", style="green")
+                    elif v_pick.lower() == "c":
+                        v_prov = input("Vision provider (e.g. gemini, openai, ollama_chat): ").strip() or "ollama_chat"
+                        v_mod = input("Vision model ID: ").strip()
+                        v_base = input("Base URL (optional, Enter to skip): ").strip()
+                        v_key = "" if v_prov in ("ollama", "ollama_chat") else getpass.getpass("API Key (hidden, Enter if none): ").strip()
+                        if v_mod:
+                            cur_prof.roles["VISION"] = RoleConfig(
+                                provider="ollama_chat" if v_prov == "ollama" else v_prov,
+                                model=v_mod,
+                                api_key=v_key,
+                                api_base=v_base,
+                            )
+                            save_profile(cur_prof)
+                            _print(f"Saved VISION helper: {v_prov}/{v_mod}\n", style="green")
+                except (KeyboardInterrupt, EOFError):
+                    print("\nCancelled.")
                 continue
             if cmd == "/mode":
                 modes = ["ask", "plan", "edit", "agent"]
@@ -2040,6 +2184,16 @@ def main() -> None:
                     except Exception as exc:
                         exec_display.finish()
                         _print(f"\n[error] {_format_cli_error(str(exc))}\n", style="bold red")
+
+
+def main() -> None:
+    try:
+        _run_cli()
+    except (KeyboardInterrupt, EOFError):
+        try:
+            print("\nBye!", flush=True)
+        except BaseException:
+            pass
 
 
 if __name__ == "__main__":

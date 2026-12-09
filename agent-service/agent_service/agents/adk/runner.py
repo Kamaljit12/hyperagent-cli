@@ -266,6 +266,14 @@ async def _run_adk_turn_async(
             session_id=session_id,
         )
         expanded, all_images = _ide_graph._extract_mentions_and_images(workspace_path, prompt, images)
+        if all_images:
+            from ...llm.vision import describe_images_if_needed
+
+            vision_note, all_images = describe_images_if_needed(
+                all_images, llm_profile, prompt, on_event=on_event
+            )
+            if vision_note:
+                expanded = f"{expanded}\n\n{vision_note}".strip()
         user_content = f"{context_prefix}\n\n{expanded}".strip() if context_prefix else expanded
 
         if session is None:
