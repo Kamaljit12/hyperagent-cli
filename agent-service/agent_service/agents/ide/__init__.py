@@ -41,6 +41,7 @@ def run_ide_turn(
     allow_external_paths: bool = False,
     on_event: Optional[Callable[[dict], None]] = None,
     engine: Optional[str] = None,
+    images: Optional[list[dict]] = None,
 ) -> dict:
     chosen = _resolve_engine(session_id, engine)
     if chosen == "adk":
@@ -54,6 +55,7 @@ def run_ide_turn(
             context_prefix=context_prefix,
             allow_external_paths=allow_external_paths,
             on_event=on_event,
+            images=images,
         )
     return _lg_run_ide_turn(
         session_id,
@@ -65,6 +67,7 @@ def run_ide_turn(
         context_prefix=context_prefix,
         allow_external_paths=allow_external_paths,
         on_event=on_event,
+        images=images,
     )
 
 

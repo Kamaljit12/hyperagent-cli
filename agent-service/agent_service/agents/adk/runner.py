@@ -5,6 +5,7 @@ Google ADK Runner, SQLite session persistence, approval pause/resume, and event 
 from __future__ import annotations
 
 import asyncio
+import base64
 import concurrent.futures
 import logging
 from pathlib import Path
@@ -255,6 +256,7 @@ async def _run_adk_turn_async(
     context_prefix: str,
     allow_external_paths: bool,
     on_event: Optional[Callable[[dict], None]],
+    images: Optional[list[dict]] = None,
 ) -> dict[str, Any]:
     session_service = _create_session_service()
     try:
@@ -263,7 +265,7 @@ async def _run_adk_turn_async(
             user_id=_USER_ID,
             session_id=session_id,
         )
-        expanded = _expand_inline_mentions(workspace_path, prompt)
+        expanded, all_images = _ide_graph._extract_mentions_and_images(workspace_path, prompt, images)
         user_content = f"{context_prefix}\n\n{expanded}".strip() if context_prefix else expanded
 
         if session is None:
@@ -327,6 +329,15 @@ async def _run_adk_turn_async(
         )
         register_runtime(runtime)
         try:
+            user_parts: list[types.Part] = [types.Part(text=user_content)]
+            for img in all_images:
+                if img.get("data_b64"):
+                    user_parts.append(
+                        types.Part.from_bytes(
+                            data=base64.b64decode(img["data_b64"]),
+                            mime_type=img.get("mime_type", "image/png"),
+                        )
+                    )
             return await _drive_runner(
                 session_service=session_service,
                 session_id=session_id,
@@ -335,7 +346,7 @@ async def _run_adk_turn_async(
                 approval_policy=approval_policy,
                 llm_profile=llm_profile,
                 allow_external_paths=allow_external_paths,
-                new_message=types.Content(role="user", parts=[types.Part(text=user_content)]),
+                new_message=types.Content(role="user", parts=user_parts),
                 invocation_id=None,
                 state_delta=state_delta,
                 runtime=runtime,
@@ -482,6 +493,7 @@ def run_adk_turn(
     context_prefix: str = "",
     allow_external_paths: bool = False,
     on_event: Optional[Callable[[dict], None]] = None,
+    images: Optional[list[dict]] = None,
 ) -> dict[str, Any]:
     """Run one interactive user turn using the Google ADK orchestrator."""
     return _run_coro(
@@ -495,6 +507,7 @@ def run_adk_turn(
             context_prefix=context_prefix,
             allow_external_paths=allow_external_paths,
             on_event=on_event,
+            images=images,
         )
     )
 

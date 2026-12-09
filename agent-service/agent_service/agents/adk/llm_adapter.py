@@ -11,6 +11,7 @@ Preserves all existing LLMRouter capabilities inside Google ADK:
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import threading
@@ -175,7 +176,24 @@ def _llm_request_to_openai(llm_request: LlmRequest) -> tuple[list[dict[str, Any]
                 messages.append(msg)
         else:
             text_chunks = [p.text for p in parts if getattr(p, "text", None)]
-            if text_chunks:
+            image_blocks: list[dict[str, Any]] = []
+            for p in parts:
+                inline = getattr(p, "inline_data", None)
+                if inline and getattr(inline, "data", None):
+                    raw = inline.data
+                    b64 = base64.b64encode(raw).decode("ascii") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                    mime = getattr(inline, "mime_type", None) or "image/png"
+                    image_blocks.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{b64}"},
+                    })
+            if image_blocks:
+                content_blocks: list[dict[str, Any]] = []
+                if text_chunks:
+                    content_blocks.append({"type": "text", "text": "\n".join(text_chunks)})
+                content_blocks.extend(image_blocks)
+                messages.append({"role": "user", "content": content_blocks})
+            elif text_chunks:
                 messages.append({"role": "user", "content": "\n".join(text_chunks)})
             for p in parts:
                 fr = getattr(p, "function_response", None)

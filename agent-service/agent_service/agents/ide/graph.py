@@ -13,8 +13,10 @@ Graph:
 """
 
 import asyncio
+import base64
 import json
 import logging
+import mimetypes
 import platform
 import re
 import threading
@@ -184,28 +186,62 @@ def _load_project_instructions(workspace_path: str) -> str:
     return ""
 
 
-def _expand_inline_mentions(workspace_path: str, prompt: str) -> str:
-    """Attach contents of any @path/to/file references found in the prompt."""
-    from ...tools import read_file, safe_repo_path
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
-    matches = re.findall(r"@([A-Za-z0-9_.\-/\\]+)", prompt)
+
+def _extract_mentions_and_images(
+    workspace_path: str,
+    prompt: str,
+    images: Optional[list[dict]] = None,
+) -> tuple[str, list[dict]]:
+    """Expand @file:<path>, @dir:<path>, and @<path> references and collect any attached images."""
+    from ...tools import list_files, read_file, safe_repo_path
+
+    attached_images: list[dict] = list(images or [])
+    matches = re.findall(r"@(?:(file|dir):)?([A-Za-z0-9_.\-/\\]+)", prompt)
     if not matches:
-        return prompt
+        return prompt, attached_images
+
     blocks = []
-    seen = set()
-    for rel in matches[:6]:
-        if rel in seen:
+    seen: set[tuple[str, str]] = set()
+    for kind, rel in matches[:8]:
+        key = (kind or "", rel)
+        if key in seen:
             continue
-        seen.add(rel)
+        seen.add(key)
         try:
             fp = safe_repo_path(workspace_path, rel)
-            if fp.is_file():
-                blocks.append(f"--- @{rel} ---\n{read_file(fp)[:4000]}")
+            if kind == "dir" or (not kind and fp.is_dir()):
+                if fp.is_dir():
+                    entries = list_files(workspace_path, sub_path=rel, max_depth=3, max_results=80)
+                    tree = "\n".join(
+                        f"  - {e['path']}{'/' if e['type'] == 'dir' else ''}" for e in entries
+                    ) or "  (empty directory)"
+                    blocks.append(f"--- @dir:{rel} ---\n{tree}")
+            elif fp.is_file():
+                if fp.suffix.lower() in _IMAGE_EXTS:
+                    raw = fp.read_bytes()
+                    if len(raw) <= 10 * 1024 * 1024:
+                        mime = mimetypes.guess_type(fp.name)[0] or "image/png"
+                        attached_images.append({
+                            "mime_type": mime,
+                            "data_b64": base64.b64encode(raw).decode("ascii"),
+                            "label": rel,
+                        })
+                else:
+                    blocks.append(f"--- @{rel} ---\n{read_file(fp)[:4000]}")
         except Exception:
             continue
+
     if not blocks:
-        return prompt
-    return f"{prompt}\n\nReferenced files:\n" + "\n\n".join(blocks)
+        return prompt, attached_images
+    return f"{prompt}\n\nReferenced files:\n" + "\n\n".join(blocks), attached_images
+
+
+def _expand_inline_mentions(workspace_path: str, prompt: str) -> str:
+    """Attach contents of any @path/to/file or @dir:path references found in the prompt."""
+    expanded, _ = _extract_mentions_and_images(workspace_path, prompt)
+    return expanded
 
 
 def _resolve_budget(profile_name: str) -> RunBudget:
@@ -550,13 +586,28 @@ def run_ide_turn(
     context_prefix: str = "",
     allow_external_paths: bool = False,
     on_event: Optional[Callable[[dict], None]] = None,
+    images: Optional[list[dict]] = None,
 ) -> dict:
     """Run one interactive user prompt on the IDE session graph."""
     config = {"configurable": {"thread_id": f"ide-{session_id}"}}
     existing = _ide_graph.get_state(config)
 
-    expanded_prompt = _expand_inline_mentions(workspace_path, prompt)
-    user_content = f"{context_prefix}\n\n{expanded_prompt}".strip() if context_prefix else expanded_prompt
+    expanded_prompt, all_images = _extract_mentions_and_images(workspace_path, prompt, images)
+    user_text = f"{context_prefix}\n\n{expanded_prompt}".strip() if context_prefix else expanded_prompt
+    if all_images:
+        user_content: str | list[dict] = [
+            {"type": "text", "text": user_text},
+            *[
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{img.get('mime_type', 'image/png')};base64,{img['data_b64']}"},
+                }
+                for img in all_images
+                if img.get("data_b64")
+            ],
+        ]
+    else:
+        user_content = user_text
 
     if existing and existing.values:
         prev = dict(existing.values)

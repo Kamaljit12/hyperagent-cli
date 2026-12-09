@@ -8,16 +8,19 @@ Usage:
 """
 
 import argparse
+import base64
 import difflib
 import getpass
 import html
 import json
 import logging
+import mimetypes
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -98,6 +101,7 @@ _SLASH_COMMANDS = [
     "/diff",
     "/undo",
     "/copy",
+    "/paste",
     "/doctor",
     "/clear",
     "/help",
@@ -229,7 +233,7 @@ def _print_banner(workspace_path: str, active_model: str, mode: str, policy: str
         content = Group(
             f"[bold white]✻ Welcome to Hyper Agent[/bold white]  [green]● ready[/green]\n",
             grid,
-            "\n[dim]Tips: @file to attach · /files tree · /model switch · /help commands[/dim]",
+            "\n[dim]Tips: @file: / @dir: attach · Alt+V or /paste screenshot · /files tree · /model switch · /help[/dim]",
         )
         console.print(
             Panel(
@@ -270,6 +274,7 @@ def _print_help() -> None:
             ("/diff [compact|file]", "Show per-file diff summary and colored hunks"),
             ("/undo [last]", "Discard all uncommitted changes, or revert last turn"),
             ("/copy", "Copy the last assistant reply to clipboard"),
+            ("/paste", "Attach copied screenshot/image from clipboard (or press Alt+V)"),
             ("/doctor", "Check Git, ripgrep, Docker, and LLM profile health"),
             ("/clear", "Start a fresh conversation session"),
             ("/help", "Show this help"),
@@ -1374,6 +1379,109 @@ def _init_project_doc(workspace_path: str) -> None:
     _print(f"Created {target}", style="green")
 
 
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+
+def _grab_clipboard_image() -> Optional[dict]:
+    """Read an image or copied image file from the system clipboard, returning {mime_type, data_b64, size_kb}."""
+    if os.name == "nt":
+        tmp_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tmp_path = tf.name
+            ps_script = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "if ([System.Windows.Forms.Clipboard]::ContainsImage()) { "
+                "  $img = [System.Windows.Forms.Clipboard]::GetImage(); "
+                f"  $img.Save('{tmp_path}', [System.Drawing.Imaging.ImageFormat]::Png); "
+                "  Write-Output 'IMAGE'; "
+                "} elseif ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) { "
+                "  $files = [System.Windows.Forms.Clipboard]::GetFileDropList(); "
+                "  if ($files.Count -gt 0) { Write-Output ('FILE:' + $files[0]) } "
+                "}"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            out = (proc.stdout or "").strip()
+            if out == "IMAGE" and Path(tmp_path).exists() and Path(tmp_path).stat().st_size > 0:
+                raw = Path(tmp_path).read_bytes()
+                return {
+                    "mime_type": "image/png",
+                    "data_b64": base64.b64encode(raw).decode("ascii"),
+                    "size_kb": max(1, len(raw) // 1024),
+                }
+            if out.startswith("FILE:"):
+                fp = Path(out[5:].strip())
+                if fp.is_file() and fp.suffix.lower() in _IMAGE_EXTS:
+                    raw = fp.read_bytes()
+                    if 0 < len(raw) <= 10 * 1024 * 1024:
+                        mime = mimetypes.guess_type(fp.name)[0] or "image/png"
+                        return {
+                            "mime_type": mime,
+                            "data_b64": base64.b64encode(raw).decode("ascii"),
+                            "size_kb": max(1, len(raw) // 1024),
+                        }
+        except Exception:
+            pass
+        finally:
+            if tmp_path:
+                try:
+                    Path(tmp_path).unlink(missing_ok=True)
+                except Exception:
+                    pass
+    else:
+        for cmd in (
+            ["wl-paste", "--type", "image/png"],
+            ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"],
+            ["pngpaste", "-"],
+        ):
+            if shutil.which(cmd[0]):
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, timeout=4)
+                    if proc.returncode == 0 and proc.stdout:
+                        raw = proc.stdout
+                        return {
+                            "mime_type": "image/png",
+                            "data_b64": base64.b64encode(raw).decode("ascii"),
+                            "size_kb": max(1, len(raw) // 1024),
+                        }
+                except Exception:
+                    pass
+
+    try:
+        import io
+        from PIL import ImageGrab  # type: ignore
+
+        clip = ImageGrab.grabclipboard()
+        if clip is not None:
+            if isinstance(clip, list) and clip:
+                fp = Path(str(clip[0]))
+                if fp.is_file() and fp.suffix.lower() in _IMAGE_EXTS:
+                    raw = fp.read_bytes()
+                    mime = mimetypes.guess_type(fp.name)[0] or "image/png"
+                    return {
+                        "mime_type": mime,
+                        "data_b64": base64.b64encode(raw).decode("ascii"),
+                        "size_kb": max(1, len(raw) // 1024),
+                    }
+            elif hasattr(clip, "save"):
+                buf = io.BytesIO()
+                clip.save(buf, format="PNG")
+                raw = buf.getvalue()
+                return {
+                    "mime_type": "image/png",
+                    "data_b64": base64.b64encode(raw).decode("ascii"),
+                    "size_kb": max(1, len(raw) // 1024),
+                }
+    except Exception:
+        pass
+    return None
+
+
 if _HAS_PTK:
     class _HyperCompleter(Completer):
         def __init__(self, workspace_path: str):
@@ -1385,15 +1493,38 @@ if _HAS_PTK:
                 for cmd in _SLASH_COMMANDS:
                     if cmd.startswith(text):
                         yield Completion(cmd, start_position=-len(text))
-            elif "@" in text.split()[-1] if text.split() else False:
-                token = text.split()[-1]
-                prefix = token.lstrip("@")
-                try:
-                    for e in list_files(self.workspace_path, max_depth=3, max_results=200):
-                        if e["type"] == "file" and prefix in e["path"]:
-                            yield Completion(f"@{e['path']}", start_position=-len(token))
-                except Exception:
-                    pass
+                return
+
+            last_tok = text.split()[-1] if text.split() else ""
+            if not last_tok.startswith("@"):
+                return
+
+            if last_tok.startswith("@file:"):
+                prefix = last_tok[len("@file:"):]
+                kind_filter = "file"
+                out_prefix = "@file:"
+            elif last_tok.startswith("@dir:"):
+                prefix = last_tok[len("@dir:"):]
+                kind_filter = "dir"
+                out_prefix = "@dir:"
+            else:
+                prefix = last_tok[1:]
+                kind_filter = None
+                out_prefix = "@"
+
+            try:
+                for e in list_files(self.workspace_path, max_depth=3, max_results=200):
+                    etype = e["type"]
+                    epath = e["path"]
+                    if kind_filter and etype != kind_filter:
+                        continue
+                    if prefix in epath:
+                        if out_prefix == "@" and etype == "dir":
+                            yield Completion(f"@dir:{epath}", start_position=-len(last_tok))
+                        else:
+                            yield Completion(f"{out_prefix}{epath}", start_position=-len(last_tok))
+            except Exception:
+                pass
 
 
 def main() -> None:
@@ -1481,6 +1612,7 @@ def main() -> None:
     last_budget: dict | None = None
     last_reply: str = ""
     last_turn_changed_files: list[str] = []
+    pending_images: list[dict] = []
     prof = get_profile(profile_name)
     active_model = prof.roles["CODER"].litellm_model() if prof and "CODER" in prof.roles else "unknown"
 
@@ -1495,13 +1627,36 @@ def main() -> None:
             "bottom-toolbar.text": "bg:#19191b #a1a1a6",
         })
 
+        kb = KeyBindings()
+
+        def _attach_clipboard_image_to_buffer(buf) -> bool:
+            img = _grab_clipboard_image()
+            if not img:
+                return False
+            idx = len(pending_images) + 1
+            img["label"] = f"Image #{idx}"
+            pending_images.append(img)
+            buf.insert_text(f"[Image #{idx}] ")
+            return True
+
+        @kb.add("escape", "v")
+        def _on_alt_v(event) -> None:
+            if not _attach_clipboard_image_to_buffer(event.current_buffer):
+                event.app.invalidate()
+
+        @kb.add("c-v")
+        def _on_ctrl_v(event) -> None:
+            if not _attach_clipboard_image_to_buffer(event.current_buffer):
+                event.current_buffer.paste_clipboard()
+
         def _bottom_toolbar():
             tok = last_budget.get("tokens_used", 0) if last_budget else 0
             usd = last_budget.get("usd_spent", 0.0) if last_budget else 0.0
+            img_part = f"  │  <ansiyellow>{len(pending_images)} image(s) attached</ansiyellow>" if pending_images else ""
             return HTML(
                 f" <ansigreen>●</ansigreen> <b>{html.escape(session_title)}</b>  │  "
                 f"<ansicyan>{html.escape(active_model)}</ansicyan>  │  "
-                f"{mode} · {policy}  │  {tok:,} tok · ${usd:.4f} "
+                f"{mode} · {policy}  │  {tok:,} tok · ${usd:.4f}{img_part} "
             )
 
         ptk_session = PromptSession(
@@ -1509,6 +1664,7 @@ def main() -> None:
             completer=_HyperCompleter(workspace_path),
             bottom_toolbar=_bottom_toolbar,
             style=ptk_style,
+            key_bindings=kb,
         )
 
     while True:
@@ -1769,17 +1925,34 @@ def main() -> None:
                         f"  Model     : {active_model}\n",
                     )
                 continue
+            if cmd == "/paste":
+                img = _grab_clipboard_image()
+                if img:
+                    idx = len(pending_images) + 1
+                    img["label"] = f"Image #{idx}"
+                    pending_images.append(img)
+                    _print(
+                        f"  Attached [Image #{idx}] ({img['size_kb']} KB, {img['mime_type']}). "
+                        "Type your prompt to send it.\n",
+                        style="green",
+                    )
+                else:
+                    _print("  No image found in clipboard. Copy a screenshot or image file first.\n", style="yellow")
+                continue
             if cmd == "/clear":
                 delete_ide_session(session_id)
                 session_id = uuid.uuid4().hex[:10]
                 last_budget = None
                 last_reply = ""
+                pending_images.clear()
                 _print("Started a fresh conversation session.\n", style="green")
                 continue
 
             _print(f"Unknown command: {cmd}. Type /help for available commands.\n", style="yellow")
             continue
 
+        turn_images = list(pending_images)
+        pending_images.clear()
         display = _StreamDisplay()
         try:
             result = run_ide_turn(
@@ -1792,6 +1965,7 @@ def main() -> None:
                 allow_external_paths=True,
                 on_event=display.on_event,
                 engine=engine,
+                images=turn_images or None,
             )
             result, policy = _handle_approval(
                 session_id,
