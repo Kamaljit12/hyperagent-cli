@@ -20,6 +20,7 @@ import mimetypes
 import platform
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -619,6 +620,14 @@ def run_ide_turn(
 
     if existing and existing.values:
         prev = dict(existing.values)
+        session_started_at = prev.get("session_started_at") or time.time()
+        if (time.time() - float(session_started_at)) >= 86400:
+            log.info("[ide:%s] Session expired (>24h); resetting session automatically.", session_id)
+            delete_checkpoint(f"ide-{session_id}")
+            existing = None
+
+    if existing and existing.values:
+        prev = dict(existing.values)
         messages = list(prev.get("messages", []))
         # Auto-compact if context usage is critical (>= 90%) and history is long enough
         ctx_info = _compute_context_info(messages, prev.get("llm_calls", []), llm_profile, mode)
@@ -631,14 +640,19 @@ def run_ide_turn(
                     messages = list(prev.get("messages", []))
             except Exception as exc:
                 log.warning("[ide:%s] Auto-compact skipped: %s", session_id, exc)
+        budget = get_budget(prev) if "budget" in prev else _resolve_budget(llm_profile)
+        budget.refresh_turn_timer(min_wallclock_seconds=86400)
+        session_started_at = prev.get("session_started_at") or time.time()
         messages.append({"role": "user", "content": user_content})
         state = {
             **prev,
+            "session_started_at": float(session_started_at),
             "workspace_path": workspace_path,
             "mode": mode,
             "approval_policy": approval_policy,
             "llm_profile": llm_profile,
             "allow_external_paths": allow_external_paths,
+            "budget": budget.model_dump(),
             "messages": messages,
             "iterations": 0,
             "changed_files": [],
@@ -646,14 +660,17 @@ def run_ide_turn(
             "error_message": None,
         }
     else:
+        budget = _resolve_budget(llm_profile)
+        budget.refresh_turn_timer(min_wallclock_seconds=86400)
         state = {
             "session_id": session_id,
+            "session_started_at": time.time(),
             "workspace_path": workspace_path,
             "mode": mode,
             "approval_policy": approval_policy,
             "llm_profile": llm_profile,
             "allow_external_paths": allow_external_paths,
-            "budget": _resolve_budget(llm_profile).model_dump(),
+            "budget": budget.model_dump(),
             "messages": [{"role": "user", "content": user_content}],
             "pending_tool_calls": [],
             "changed_files": [],

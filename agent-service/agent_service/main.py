@@ -77,6 +77,13 @@ async def analyze(req: AnalyzeRequest):
     to callback_url when done.
     """
     from .agents.architect.graph import run_architect_job
+    from .llm.profile_store import get as get_profile
+
+    if req.llm_profile and req.llm_profile != "default" and get_profile(req.llm_profile) is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"LLM profile '{req.llm_profile}' not found in agent-service. Edit and save the profile in Settings to sync it.",
+        )
 
     job_id = f"analyze-{req.task_id}"
     trace_id = str(uuid.uuid4())
@@ -106,6 +113,13 @@ async def execute(req: ExecuteRequest):
     posts the result to callback_url.
     """
     from .agents.coder.graph import run_coder_job
+    from .llm.profile_store import get as get_profile
+
+    if req.llm_profile and req.llm_profile != "default" and get_profile(req.llm_profile) is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"LLM profile '{req.llm_profile}' not found in agent-service. Edit and save the profile in Settings to sync it.",
+        )
 
     job_id = f"execute-{req.task_id}"
     trace_id = str(uuid.uuid4())

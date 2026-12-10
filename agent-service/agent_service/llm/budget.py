@@ -18,6 +18,13 @@ class RunBudget(BaseModel):
     usd_spent: float = 0.0
     retries_used: int = 0
     started_at: float = Field(default_factory=time.monotonic)
+    session_started_at: float = Field(default_factory=time.time)
+
+    def refresh_turn_timer(self, *, min_wallclock_seconds: int = 86400) -> None:
+        """Reset monotonic turn timer (safe across restarts) and ensure >= 24h interactive limit."""
+        self.started_at = time.monotonic()
+        if self.max_wallclock_seconds < min_wallclock_seconds:
+            self.max_wallclock_seconds = min_wallclock_seconds
 
     def check_not_exceeded(self) -> None:
         elapsed = time.monotonic() - self.started_at

@@ -84,7 +84,7 @@ class RoleConfig(BaseModel):
 class BudgetConfig(BaseModel):
     max_tokens: int = 1_500_000
     max_usd: float = 5.0
-    max_wallclock_seconds: int = 1800
+    max_wallclock_seconds: int = 86400
     max_retries: int = 3
 
 
@@ -157,20 +157,52 @@ def get(name: str) -> Optional[LLMProfile]:
     local_profile = _get_local(name)
     if local_profile:
         _cache[name] = (local_profile, time.monotonic())
+        # Re-hydrate Redis if it was restarted/flushed
+        try:
+            r = _conn()
+            r.set(f"{_PROFILE_PREFIX}{name}", local_profile.model_dump_json())
+            r.sadd(_PROFILES_INDEX, name)
+        except Exception:
+            pass
     return local_profile
 
 
 def list_profiles() -> list[str]:
-    """Return all saved profile names."""
-    r = _conn()
-    return sorted(r.smembers(_PROFILES_INDEX))
+    """Return all saved profile names across Redis and local store."""
+    names: set[str] = set()
+    try:
+        r = _conn()
+        names.update(r.smembers(_PROFILES_INDEX))
+    except Exception:
+        pass
+    try:
+        if _LOCAL_CONFIG_PATH.exists():
+            data = json.loads(_LOCAL_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                names.update(data.keys())
+    except Exception:
+        pass
+    return sorted(names)
 
 
 def delete(name: str) -> bool:
     """Delete a profile. Returns True if it existed."""
-    r = _conn()
-    deleted = r.delete(f"{_PROFILE_PREFIX}{name}")
-    r.srem(_PROFILES_INDEX, name)
+    deleted = 0
+    try:
+        r = _conn()
+        deleted = r.delete(f"{_PROFILE_PREFIX}{name}")
+        r.srem(_PROFILES_INDEX, name)
+    except Exception:
+        pass
+    try:
+        if _LOCAL_CONFIG_PATH.exists():
+            data = json.loads(_LOCAL_CONFIG_PATH.read_text(encoding="utf-8"))
+            if name in data:
+                del data[name]
+                _LOCAL_CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                deleted = max(deleted, 1)
+    except Exception:
+        pass
     _cache.pop(name, None)
     log.info("Deleted LLM profile '%s'", name)
     return deleted > 0
@@ -178,15 +210,12 @@ def delete(name: str) -> bool:
 
 def get_or_fallback(name: str) -> Optional[LLMProfile]:
     """
-    Load profile by name. If not found, try 'default'.
-    Returns None if neither exists.
+    Load profile by name.
+    Only falls back to 'default' when name is empty or 'default' so an explicit
+    profile (e.g. 'ollama-project') never silently runs on a different provider.
     """
-    profile = get(name)
-    if profile:
-        return profile
-    if name != "default":
-        return get("default")
-    return None
+    target = (name or "default").strip() or "default"
+    return get(target)
 
 
 # ── Known-bad model names that need to be replaced on boot ────────────────────

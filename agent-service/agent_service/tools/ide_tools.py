@@ -249,6 +249,7 @@ def search_replace(
         raise ValueError(err)
 
     snap = _snapshot_path(target)
+    snap.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(target, snap)
     target.write_text(new_source, encoding="utf-8")
     log.info("search_replace applied to %s (%d edit(s))", target, len(edit_list))

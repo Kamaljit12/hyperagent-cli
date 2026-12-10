@@ -9,8 +9,9 @@ Or via Docker:
 """
 
 import logging
+import os
 import redis
-from rq import Worker
+from rq import SimpleWorker, Worker
 
 from .config import settings
 
@@ -22,7 +23,8 @@ logging.basicConfig(
 
 def main():
     conn = redis.from_url(settings.redis_url)
-    worker = Worker(["agent-jobs"], connection=conn)
+    worker_cls = SimpleWorker if os.name == "nt" else Worker
+    worker = worker_cls(["agent-jobs"], connection=conn)
     worker.work()
 
 

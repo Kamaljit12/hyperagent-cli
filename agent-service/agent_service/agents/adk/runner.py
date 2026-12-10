@@ -8,6 +8,7 @@ import asyncio
 import base64
 import concurrent.futures
 import logging
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -276,10 +277,24 @@ async def _run_adk_turn_async(
                 expanded = f"{expanded}\n\n{vision_note}".strip()
         user_content = f"{context_prefix}\n\n{expanded}".strip() if context_prefix else expanded
 
+        if session is not None:
+            prev_state = dict(session.state)
+            session_started_at = prev_state.get("session_started_at") or getattr(session, "last_update_time", None) or time.time()
+            if (time.time() - float(session_started_at)) >= 86400:
+                log.info("[adk:%s] Session expired (>24h); resetting session automatically.", session_id)
+                await session_service.delete_session(
+                    app_name=_APP_NAME,
+                    user_id=_USER_ID,
+                    session_id=session_id,
+                )
+                session = None
+
         if session is None:
             budget = _ide_graph._resolve_budget(llm_profile)
+            budget.refresh_turn_timer(min_wallclock_seconds=86400)
             initial_state: dict[str, Any] = {
                 "session_id": session_id,
+                "session_started_at": time.time(),
                 "workspace_path": workspace_path,
                 "mode": mode,
                 "approval_policy": approval_policy,
@@ -319,12 +334,16 @@ async def _run_adk_turn_async(
                     log.warning("[adk:%s] Auto-compact skipped: %s", session_id, exc)
             raw_budget = prev_state.get("budget")
             budget = RunBudget.model_validate(raw_budget) if isinstance(raw_budget, dict) else _ide_graph._resolve_budget(llm_profile)
+            budget.refresh_turn_timer(min_wallclock_seconds=86400)
+            session_started_at = prev_state.get("session_started_at") or getattr(session, "last_update_time", None) or time.time()
             state_delta = {
+                "session_started_at": float(session_started_at),
                 "workspace_path": workspace_path,
                 "mode": mode,
                 "approval_policy": approval_policy,
                 "llm_profile": llm_profile,
                 "allow_external_paths": allow_external_paths,
+                "budget": budget.model_dump(),
                 "changed_files": [],
                 "_adk_pending_approval": None,
             }

@@ -54,7 +54,7 @@ def node_prepare_repo(state: dict) -> dict:
         return {**state, "status": "failed", "error_message": str(exc)}
 
 
-# ── Node 2: Iterative code investigation ──────────────────────────────────────
+# ── Node 2: Iterative code investigation (Hyper Agent in read-only `ask` mode) ──
 
 def node_investigate_code(state: dict) -> dict:
     if state.get("status") == "failed":
@@ -64,76 +64,68 @@ def node_investigate_code(state: dict) -> dict:
     repo_path = state["workspace_path"]
     description = state["description"]
     repo_tree = state.get("repo_tree", "")
+    profile_name = state.get("llm_profile", "default")
     budget = get_budget(state)
     llm_calls: list = state.get("llm_calls", [])
 
-    system_prompt = (
-        "You are an expert code investigator. "
-        "Given a bug description and a repository, identify the files and symbols "
-        "responsible for the issue. Use the search results provided to trace the root cause. "
-        "Be precise about file paths and line numbers."
+    from ..ide import delete_ide_session, run_ide_turn
+
+    inv_session_id = f"analyze-inv-{task_id}"
+    investigation_prompt = (
+        "You are running in strict READ-ONLY analyzer mode to diagnose an issue and prepare "
+        "findings for a TechnicalSpec.\n\n"
+        f"Issue / Bug Description:\n{description}\n\n"
+        f"Repository Tree (top 3 levels):\n{repo_tree}\n\n"
+        "Instructions:\n"
+        "1. Use your read-only tools (list_files, search_code, read_file_lines, get_file_symbols, git_log) "
+        "to thoroughly investigate the codebase and trace the root cause.\n"
+        "2. Inspect the actual implementation files, callers, schemas, and related tests.\n"
+        "3. Provide a precise, evidence-backed engineering diagnosis covering:\n"
+        "   - Root cause (exact file paths, symbols, and line numbers)\n"
+        "   - Affected files and exact changes needed in each\n"
+        "   - Step-by-step fix plan and verification commands\n"
+        "   - Risks or edge cases to watch out for"
     )
 
-    # Initial investigation prompt
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {
-            "role": "user",
-            "content": (
-                f"Bug description:\n{description}\n\n"
-                f"Repository structure:\n{repo_tree}\n\n"
-                "List the top 5 search terms (function names, error strings, route paths) "
-                "most likely to locate the root cause. Return as JSON: "
-                '{"search_terms": ["term1", "term2", ...]}'
-            ),
-        },
-    ]
-
-    from pydantic import BaseModel
-
-    class SearchTerms(BaseModel):
-        search_terms: list[str]
-
     try:
-        resp = asyncio.run(
-            _router.complete(
-                role="ARCHITECT",
-                messages=messages,
-                response_schema=SearchTerms,
-                budget=budget,
-                profile_name=state.get("llm_profile", "default"),
-            )
+        res = run_ide_turn(
+            session_id=inv_session_id,
+            workspace_path=repo_path,
+            prompt=investigation_prompt,
+            mode="ask",  # Strict read-only: READ_ONLY_TOOLS only, no writes or run_command
+            approval_policy="safe",
+            llm_profile=profile_name,
+            allow_external_paths=False,
         )
-        llm_calls.append(resp.trace("ARCHITECT").model_dump())
-        terms: SearchTerms = resp.parsed
-    except BudgetExceededError:
-        return {**state, "status": "budget_exceeded", "error_message": "Budget exceeded during investigation"}
     except Exception as exc:
-        log.error("[%s] investigate LLM call failed: %s", task_id, exc)
+        log.error("[%s] Read-only agent investigation failed: %s", task_id, exc)
         return {**state, "status": "failed", "error_message": str(exc)}
+    finally:
+        try:
+            delete_ide_session(inv_session_id)
+        except Exception:
+            pass
 
-    # Run searches
-    all_hits = []
-    file_contexts = []
-    for term in (terms.search_terms or [])[:5]:
-        hits = search(repo_path, term, context_lines=3, max_results=20)
-        all_hits.extend(hits)
+    if res.get("error_message") or res.get("status") == "failed":
+        err = res.get("error_message") or "Read-only investigation failed"
+        log.error("[%s] Read-only agent investigation error: %s", task_id, err)
+        return {**state, "status": "failed", "error_message": err}
 
-        # For each unique file found, add a symbol summary
-        seen_files = set()
-        for hit in hits:
-            fp = hit["file"]
-            if fp not in seen_files:
-                seen_files.add(fp)
-                file_contexts.append(file_summary(fp))
+    agent_budget = res.get("budget") or {}
+    if agent_budget.get("tokens_used"):
+        budget.tokens_used += int(agent_budget.get("tokens_used", 0))
+    if agent_budget.get("usd_spent"):
+        budget.usd_spent += float(agent_budget.get("usd_spent", 0.0))
 
-    # Build a compact AST context string
-    ast_context = "\n\n".join(file_contexts[:10])  # cap at 10 files
+    findings = (res.get("reply") or "").strip()
+    log.info("[%s] Read-only agent investigation complete (%d chars)", task_id, len(findings))
 
-    log.info("[%s] Investigation complete: %d hits across %d files",
-             task_id, len(all_hits), len(set(h["file"] for h in all_hits)))
-
-    return {**state, "search_hits": all_hits, "ast_context": ast_context, "llm_calls": llm_calls}
+    return {
+        **state,
+        "search_hits": [],
+        "ast_context": findings,
+        "llm_calls": llm_calls,
+    }
 
 
 # ── Node 3: Synthesize TechnicalSpec ──────────────────────────────────────────

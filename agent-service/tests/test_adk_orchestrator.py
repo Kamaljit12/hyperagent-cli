@@ -366,12 +366,16 @@ def test_tool_hardening_backups_hints_and_outside_paths(tmp_path: Path):
     outside = tmp_path / "ext"
     outside.mkdir()
 
-    # 1. create_file saves .snap when overwriting an existing file
+    from agent_service.tools.editor import _snapshot_path
+
+    # 1. create_file saves .snap outside workspace when overwriting an existing file
     f = ws / "mod.py"
     f.write_text("x = 1\n", encoding="utf-8")
     execute_ide_tool(str(ws), "create_file", {"file_path": "mod.py", "content": "x = 2\n"})
-    assert (ws / "mod.py.snap").exists()
-    assert "x = 1" in (ws / "mod.py.snap").read_text(encoding="utf-8")
+    assert not (ws / "mod.py.snap").exists()
+    snap = _snapshot_path(f)
+    assert snap.exists()
+    assert "x = 1" in snap.read_text(encoding="utf-8")
 
     # 2. search_replace returns closest-match hint on miss
     err_json, _ = execute_ide_tool(str(ws), "search_replace", {"file_path": "mod.py", "old_text": "x = 999", "new_text": "x = 3"})

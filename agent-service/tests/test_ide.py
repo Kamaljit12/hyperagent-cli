@@ -65,10 +65,13 @@ def test_search_replace_unique_and_ambiguous(tmp_path: Path):
     f = tmp_path / "mod.py"
     f.write_text("x = 1\ny = 2\n", encoding="utf-8")
 
+    from agent_service.tools.editor import _snapshot_path
+
     res = search_replace(tmp_path, "mod.py", "x = 1", "x = 42")
     assert res["file"] == "mod.py"
     assert "x = 42" in f.read_text(encoding="utf-8")
-    assert (tmp_path / "mod.py.snap").exists()
+    assert not (tmp_path / "mod.py.snap").exists()
+    assert _snapshot_path(f).exists()
 
     # Ambiguous match must fail
     f.write_text("dup = 1\ndup = 1\n", encoding="utf-8")

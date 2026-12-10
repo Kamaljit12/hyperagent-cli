@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     # These are overridden per-profile via POST /config/llm
     run_max_tokens: int = 1_500_000
     run_max_usd: float = 5.0
-    run_max_wallclock_seconds: int = 1800
+    run_max_wallclock_seconds: int = 86400
     run_max_retries: int = 3
 
     # ── Observability (optional) ───────────────────────────────────────────────
