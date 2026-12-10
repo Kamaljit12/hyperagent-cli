@@ -61,6 +61,14 @@ def _run_coro(coro):
         return pool.submit(asyncio.run, coro).result()
 
 
+def _derive_session_title(prompt: str, workspace_path: str) -> str:
+    """Create a short human-readable title from the user's first prompt."""
+    clean = " ".join((prompt or "").split()).strip()
+    if clean:
+        return (clean[:41] + "...") if len(clean) > 44 else clean
+    return Path(workspace_path).name or "New session"
+
+
 def _create_session_service() -> DatabaseSessionService:
     return DatabaseSessionService(db_url=_adk_db_url())
 
@@ -294,6 +302,7 @@ async def _run_adk_turn_async(
             budget.refresh_turn_timer(min_wallclock_seconds=86400)
             initial_state: dict[str, Any] = {
                 "session_id": session_id,
+                "title": _derive_session_title(prompt, workspace_path),
                 "session_started_at": time.time(),
                 "workspace_path": workspace_path,
                 "mode": mode,
@@ -336,7 +345,15 @@ async def _run_adk_turn_async(
             budget = RunBudget.model_validate(raw_budget) if isinstance(raw_budget, dict) else _ide_graph._resolve_budget(llm_profile)
             budget.refresh_turn_timer(min_wallclock_seconds=86400)
             session_started_at = prev_state.get("session_started_at") or getattr(session, "last_update_time", None) or time.time()
+            existing_title = str(prev_state.get("title") or "").strip()
+            ws_name = Path(workspace_path).name
+            derived_title = (
+                existing_title
+                if existing_title and existing_title != ws_name
+                else _derive_session_title(prompt, workspace_path)
+            )
             state_delta = {
+                "title": derived_title,
                 "session_started_at": float(session_started_at),
                 "workspace_path": workspace_path,
                 "mode": mode,
@@ -568,9 +585,12 @@ async def _list_adk_sessions_async(limit: int = 15) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for s in sessions_sorted[:limit]:
             st = dict(getattr(s, "state", {}) or {})
+            ws = str(st.get("workspace_path", ""))
+            title = str(st.get("title") or "").strip() or Path(ws).name or s.id
             out.append({
                 "session_id": s.id,
-                "workspace_path": str(st.get("workspace_path", "")),
+                "title": title,
+                "workspace_path": ws,
                 "mode": str(st.get("mode", "agent")),
                 "last_update_time": float(getattr(s, "last_update_time", 0.0) or 0.0),
             })
@@ -587,3 +607,29 @@ def list_adk_sessions(limit: int = 15) -> list[dict[str, Any]]:
 def delete_adk_session(session_id: str) -> None:
     """Delete persisted ADK session state for a cleared conversation."""
     _run_coro(_delete_adk_session_async(session_id))
+
+
+async def _rename_adk_session_async(session_id: str, title: str) -> None:
+    session_service = _create_session_service()
+    try:
+        session = await session_service.get_session(
+            app_name=_APP_NAME,
+            user_id=_USER_ID,
+            session_id=session_id,
+        )
+        if session is not None:
+            await session_service.append_event(
+                session,
+                Event(
+                    invocation_id=Event.new_id(),
+                    author="system",
+                    actions=EventActions(state_delta={"title": title[:64]}),
+                ),
+            )
+    finally:
+        await session_service.close()
+
+
+def rename_adk_session(session_id: str, title: str) -> None:
+    """Persist a custom title for an ADK session."""
+    _run_coro(_rename_adk_session_async(session_id, title))

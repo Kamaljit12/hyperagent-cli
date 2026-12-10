@@ -49,6 +49,7 @@ from .agents.ide import (
     delete_ide_session,
     get_ide_session_info,
     list_ide_sessions,
+    rename_ide_session,
     request_ide_cancel,
     resume_ide_approval,
     run_ide_turn,
@@ -1606,6 +1607,42 @@ if _HAS_PTK:
                 pass
 
 
+def _format_time_ago(ts: float) -> str:
+    """Format a Unix timestamp as relative age (e.g. 'just now', '10m ago', '2h ago')."""
+    if not ts or ts <= 0:
+        return "unknown"
+    diff = max(0, int(time.time() - ts))
+    if diff < 60:
+        return "just now"
+    if diff < 3600:
+        return f"{diff // 60}m ago"
+    if diff < 86400:
+        return f"{diff // 3600}h ago"
+    return f"{diff // 86400}d ago"
+
+
+def _render_sessions_list(sessions: list[dict], current_session_id: str = "") -> None:
+    if console and _HAS_RICH:
+        tbl = Table(box=None, show_header=True, header_style="dim", padding=(0, 2))
+        tbl.add_column("#", style="dim", no_wrap=True)
+        tbl.add_column("Session", style="bold white")
+        tbl.add_column("Used", style="cyan", no_wrap=True)
+        tbl.add_column("Mode", style="yellow", no_wrap=True)
+        tbl.add_column("Workspace", style="dim")
+        for i, s in enumerate(sessions, 1):
+            mark = "●" if s["session_id"] == current_session_id else " "
+            title = s.get("title") or Path(s.get("workspace_path") or "").name or s["session_id"]
+            ago = _format_time_ago(float(s.get("last_update_time", 0.0) or 0.0))
+            tbl.add_row(f"{mark} {i}", title, ago, s.get("mode", "agent"), s.get("workspace_path", ""))
+        console.print(Panel(tbl, title="[bold]Recent Sessions[/bold]", border_style="bright_black", box=box.ROUNDED, expand=False))
+    else:
+        for i, s in enumerate(sessions, 1):
+            mark = "*" if s["session_id"] == current_session_id else " "
+            title = s.get("title") or s["session_id"]
+            ago = _format_time_ago(float(s.get("last_update_time", 0.0) or 0.0))
+            print(f"  {mark} {i}. {title}  ({ago})  [{s.get('mode', 'agent')}]  {s.get('workspace_path', '')}")
+
+
 def _run_cli() -> None:
     _configure_cli_logging()
     parser = argparse.ArgumentParser(description="Hyper Agent — interactive terminal coding agent")
@@ -1677,18 +1714,19 @@ def _run_cli() -> None:
         if args.resume != "__pick__":
             session_id = args.resume
             matched = next((s for s in sessions if s["session_id"] == session_id), None)
-            if matched and matched.get("workspace_path") and Path(matched["workspace_path"]).is_dir():
-                workspace_path = matched["workspace_path"]
+            if matched:
+                if matched.get("workspace_path") and Path(matched["workspace_path"]).is_dir():
+                    workspace_path = matched["workspace_path"]
+                session_title = matched.get("title") or Path(workspace_path).name or session_id
         elif sessions:
-            _print("\nRecent sessions:", style="bold cyan")
-            for i, s in enumerate(sessions, 1):
-                print(f"  {i}. {s['session_id']}  ({s.get('mode', 'agent')})  {s.get('workspace_path', '')}")
+            _render_sessions_list(sessions)
             pick = input("Select session [1-N, Enter for new]: ").strip()
             if pick.isdigit() and 1 <= int(pick) <= len(sessions):
                 chosen = sessions[int(pick) - 1]
                 session_id = chosen["session_id"]
                 if chosen.get("workspace_path") and Path(chosen["workspace_path"]).is_dir():
                     workspace_path = chosen["workspace_path"]
+                session_title = chosen.get("title") or Path(workspace_path).name or session_id
         else:
             _print("No previous sessions found; starting a new session.", style="dim")
     if settings.sandbox_mode == "docker":
@@ -1957,17 +1995,16 @@ def _run_cli() -> None:
                 if not sessions:
                     _print("No saved sessions found.\n", style="dim")
                     continue
-                for i, s in enumerate(sessions, 1):
-                    mark = "*" if s["session_id"] == session_id else " "
-                    print(f"  {mark} {i}. {s['session_id']}  ({s.get('mode', 'agent')})  {s.get('workspace_path', '')}")
+                _render_sessions_list(sessions, session_id)
                 pick = input("Switch to session [1-N, Enter to keep]: ").strip()
                 if pick.isdigit() and 1 <= int(pick) <= len(sessions):
                     chosen = sessions[int(pick) - 1]
                     session_id = chosen["session_id"]
                     if chosen.get("workspace_path") and Path(chosen["workspace_path"]).is_dir():
                         workspace_path = chosen["workspace_path"]
-                    session_title = Path(workspace_path).name or session_id
-                    _print(f"Resumed session {session_id} ({workspace_path}).\n", style="green")
+                    session_title = chosen.get("title") or Path(workspace_path).name or session_id
+                    ago = _format_time_ago(float(chosen.get("last_update_time", 0.0) or 0.0))
+                    _print(f"Resumed '{session_title}' ({ago}, {workspace_path}).\n", style="green")
                 continue
             if cmd in ("/session", "/status"):
                 info = get_ide_session_info(session_id, profile_name)
@@ -1992,6 +2029,7 @@ def _run_cli() -> None:
                 new_title = cmd_arg or input(f"New session name [{session_title}]: ").strip()
                 if new_title:
                     session_title = new_title[:64]
+                    rename_ide_session(session_id, session_title, engine=engine)
                     _print(f"Session renamed to: {session_title}\n", style="green")
                 continue
             if cmd in ("/usage", "/cost"):

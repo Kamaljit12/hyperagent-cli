@@ -147,6 +147,12 @@ def delete_ide_session(session_id: str) -> None:
     _adk().delete_adk_session(session_id)
 
 
+def rename_ide_session(session_id: str, title: str, engine: Optional[str] = None) -> None:
+    chosen = _resolve_engine(session_id, engine, remember=False)
+    if chosen == "adk":
+        _adk().rename_adk_session(session_id, title)
+
+
 __all__ = [
     "run_ide_turn",
     "resume_ide_approval",
@@ -155,4 +161,5 @@ __all__ = [
     "list_ide_sessions",
     "request_ide_cancel",
     "delete_ide_session",
+    "rename_ide_session",
 ]
