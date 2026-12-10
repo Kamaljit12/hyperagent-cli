@@ -25,7 +25,7 @@ from agent_service.agents.adk import runner as adk_runner
 from agent_service.agents.adk import tools as adk_tools
 from agent_service.agents.adk.agents import build_root_agent
 from agent_service.agents.adk.llm_adapter import _mask_old_observations
-from agent_service.agents.ide import list_ide_sessions, run_ide_turn
+from agent_service.agents.ide import list_ide_sessions, rename_ide_session, run_ide_turn
 from agent_service.agents.ide.tools_registry import execute_ide_tool, tools_for_mode
 from agent_service.llm import router as router_mod
 from agent_service.llm.budget import RunBudget
@@ -235,3 +235,16 @@ def test_m5_m6_observation_masking_cooldown_checklist_and_resume(tmp_path: Path,
         run_ide_turn("sess-list-1", str(tmp_path), "hello", mode="ask", engine="adk")
         listed = list_ide_sessions()
         assert any(s["session_id"] == "sess-list-1" for s in listed)
+
+        # Rename existing session and verify persisted title
+        rename_ide_session("sess-list-1", "test-session", engine="adk")
+        listed_after = list_ide_sessions()
+        match = next(s for s in listed_after if s["session_id"] == "sess-list-1")
+        assert match["title"] == "test-session"
+
+        # Rename before first turn is also preserved once session starts
+        rename_ide_session("sess-pre-rename", "early-title", engine="adk")
+        run_ide_turn("sess-pre-rename", str(tmp_path), "first prompt", mode="ask", engine="adk")
+        listed_pre = list_ide_sessions()
+        match_pre = next(s for s in listed_pre if s["session_id"] == "sess-pre-rename")
+        assert match_pre["title"] == "early-title"

@@ -5,9 +5,11 @@ Google ADK Runner, SQLite session persistence, approval pause/resume, and event 
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import concurrent.futures
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -40,6 +42,61 @@ log = logging.getLogger(__name__)
 _APP_NAME = "hyperagent"
 _USER_ID = "cli"
 _MAX_LLM_CALLS_PER_TURN = 40
+_PENDING_TITLES: dict[str, str] = {}
+
+_BG_LOCK = threading.Lock()
+_BG_LOOP: Optional[asyncio.AbstractEventLoop] = None
+_BG_THREAD: Optional[threading.Thread] = None
+_SESSION_SERVICES: dict[tuple[str, int], DatabaseSessionService] = {}
+_RUNNER_CACHE: dict[tuple[int, int], Runner] = {}
+
+
+def _get_bg_loop() -> asyncio.AbstractEventLoop:
+    """Return a shared persistent background event loop so SQLite/aiosqlite pools stay warm."""
+    global _BG_LOOP, _BG_THREAD
+    with _BG_LOCK:
+        if _BG_LOOP is not None and not _BG_LOOP.is_closed():
+            return _BG_LOOP
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def _worker() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=_worker, name="hyperagent-adk-loop", daemon=True)
+        thread.start()
+        ready.wait()
+        _BG_LOOP = loop
+        _BG_THREAD = thread
+        return loop
+
+
+def _shutdown_adk_runtime() -> None:
+    loop = _BG_LOOP
+    if loop is None or loop.is_closed():
+        return
+    services = [svc for (_, lid), svc in list(_SESSION_SERVICES.items()) if lid == id(loop)]
+
+    async def _close_all() -> None:
+        for svc in services:
+            try:
+                await svc.close()
+            except Exception:
+                pass
+
+    try:
+        asyncio.run_coroutine_threadsafe(_close_all(), loop).result(timeout=3)
+    except Exception:
+        pass
+    try:
+        loop.call_soon_threadsafe(loop.stop)
+    except Exception:
+        pass
+
+
+atexit.register(_shutdown_adk_runtime)
 
 
 def _adk_db_url() -> str:
@@ -49,16 +106,17 @@ def _adk_db_url() -> str:
 
 
 def _run_coro(coro):
-    """Run an async coroutine from sync code safely (even if a loop exists on this thread)."""
+    """Run an async coroutine on the shared persistent ADK background loop."""
     try:
-        asyncio.get_running_loop()
-        has_loop = True
+        running = asyncio.get_running_loop()
     except RuntimeError:
-        has_loop = False
-    if not has_loop:
-        return asyncio.run(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+        running = None
+
+    bg_loop = _get_bg_loop()
+    if running is bg_loop:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    return asyncio.run_coroutine_threadsafe(coro, bg_loop).result()
 
 
 def _derive_session_title(prompt: str, workspace_path: str) -> str:
@@ -71,6 +129,36 @@ def _derive_session_title(prompt: str, workspace_path: str) -> str:
 
 def _create_session_service() -> DatabaseSessionService:
     return DatabaseSessionService(db_url=_adk_db_url())
+
+
+def _acquire_session_service() -> tuple[DatabaseSessionService, bool]:
+    """Return (session_service, should_close). Reuses warm service on the persistent ADK loop."""
+    db_url = _adk_db_url()
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and _BG_LOOP is not None and loop is _BG_LOOP:
+        key = (db_url, id(loop))
+        svc = _SESSION_SERVICES.get(key)
+        if svc is None:
+            svc = DatabaseSessionService(db_url=db_url)
+            if len(_SESSION_SERVICES) >= 16:
+                _SESSION_SERVICES.pop(next(iter(_SESSION_SERVICES)))
+            _SESSION_SERVICES[key] = svc
+        return svc, False
+    return DatabaseSessionService(db_url=db_url), True
+
+
+def _get_runner(app, session_service: DatabaseSessionService) -> Runner:
+    key = (id(app), id(session_service))
+    runner = _RUNNER_CACHE.get(key)
+    if runner is None:
+        runner = Runner(app=app, session_service=session_service)
+        if len(_RUNNER_CACHE) >= 32:
+            _RUNNER_CACHE.pop(next(iter(_RUNNER_CACHE)))
+        _RUNNER_CACHE[key] = runner
+    return runner
 
 
 def _extract_event_text(event: Event) -> str:
@@ -130,7 +218,7 @@ async def _drive_runner(
         workspace_path=workspace_path,
         session_id=session_id,
     )
-    runner = Runner(app=app, session_service=session_service)
+    runner = _get_runner(app, session_service)
 
     pending_confirmations: list[dict[str, Any]] = []
     last_invocation_id: str = invocation_id or ""
@@ -267,7 +355,7 @@ async def _run_adk_turn_async(
     on_event: Optional[Callable[[dict], None]],
     images: Optional[list[dict]] = None,
 ) -> dict[str, Any]:
-    session_service = _create_session_service()
+    session_service, should_close = _acquire_session_service()
     try:
         session = await session_service.get_session(
             app_name=_APP_NAME,
@@ -276,9 +364,9 @@ async def _run_adk_turn_async(
         )
         expanded, all_images = _ide_graph._extract_mentions_and_images(workspace_path, prompt, images)
         if all_images:
-            from ...llm.vision import describe_images_if_needed
+            from ...llm.vision import describe_images_if_needed_async
 
-            vision_note, all_images = describe_images_if_needed(
+            vision_note, all_images = await describe_images_if_needed_async(
                 all_images, llm_profile, prompt, on_event=on_event
             )
             if vision_note:
@@ -300,9 +388,10 @@ async def _run_adk_turn_async(
         if session is None:
             budget = _ide_graph._resolve_budget(llm_profile)
             budget.refresh_turn_timer(min_wallclock_seconds=86400)
+            custom_title = _PENDING_TITLES.pop(session_id, None)
             initial_state: dict[str, Any] = {
                 "session_id": session_id,
-                "title": _derive_session_title(prompt, workspace_path),
+                "title": custom_title or _derive_session_title(prompt, workspace_path),
                 "session_started_at": time.time(),
                 "workspace_path": workspace_path,
                 "mode": mode,
@@ -327,7 +416,7 @@ async def _run_adk_turn_async(
             raw_msgs = _session_messages_for_context(session)
             llm_calls = list(prev_state.get("llm_calls", []))
             ctx_info = _compute_context_info(raw_msgs, llm_calls, llm_profile, mode)
-            if ctx_info["context_pct"] >= 90 and len(raw_msgs) > 6:
+            if ctx_info["context_pct"] >= 75 and len(raw_msgs) > 6:
                 try:
                     from .compactor import _compact_adk_session_async
                     await _compact_adk_session_async(session_id, llm_profile=llm_profile)
@@ -398,7 +487,8 @@ async def _run_adk_turn_async(
         finally:
             clear_runtime(session_id)
     finally:
-        await session_service.close()
+        if should_close:
+            await session_service.close()
 
 
 async def _resume_adk_approval_async(
@@ -408,7 +498,7 @@ async def _resume_adk_approval_async(
     on_event: Optional[Callable[[dict], None]],
     approval_policy: Optional[ApprovalPolicy] = None,
 ) -> dict[str, Any]:
-    session_service = _create_session_service()
+    session_service, should_close = _acquire_session_service()
     try:
         session = await session_service.get_session(
             app_name=_APP_NAME,
@@ -470,11 +560,12 @@ async def _resume_adk_approval_async(
         finally:
             clear_runtime(session_id)
     finally:
-        await session_service.close()
+        if should_close:
+            await session_service.close()
 
 
 async def _get_adk_session_info_async(session_id: str, llm_profile: str) -> dict[str, Any]:
-    session_service = _create_session_service()
+    session_service, should_close = _acquire_session_service()
     try:
         session = await session_service.get_session(
             app_name=_APP_NAME,
@@ -509,11 +600,13 @@ async def _get_adk_session_info_async(session_id: str, llm_profile: str) -> dict
             "context": ctx,
         }
     finally:
-        await session_service.close()
+        if should_close:
+            await session_service.close()
 
 
 async def _delete_adk_session_async(session_id: str) -> None:
-    session_service = _create_session_service()
+    _PENDING_TITLES.pop(session_id, None)
+    session_service, should_close = _acquire_session_service()
     try:
         await session_service.delete_session(
             app_name=_APP_NAME,
@@ -523,7 +616,8 @@ async def _delete_adk_session_async(session_id: str) -> None:
     except Exception:
         pass
     finally:
-        await session_service.close()
+        if should_close:
+            await session_service.close()
 
 
 def run_adk_turn(
@@ -573,7 +667,7 @@ def get_adk_session_info(session_id: str, llm_profile: str = "default") -> dict[
 
 
 async def _list_adk_sessions_async(limit: int = 15) -> list[dict[str, Any]]:
-    session_service = _create_session_service()
+    session_service, should_close = _acquire_session_service()
     try:
         resp = await session_service.list_sessions(app_name=_APP_NAME, user_id=_USER_ID)
         sessions = getattr(resp, "sessions", []) or []
@@ -596,7 +690,8 @@ async def _list_adk_sessions_async(limit: int = 15) -> list[dict[str, Any]]:
             })
         return out
     finally:
-        await session_service.close()
+        if should_close:
+            await session_service.close()
 
 
 def list_adk_sessions(limit: int = 15) -> list[dict[str, Any]]:
@@ -610,24 +705,30 @@ def delete_adk_session(session_id: str) -> None:
 
 
 async def _rename_adk_session_async(session_id: str, title: str) -> None:
-    session_service = _create_session_service()
+    clean_title = title[:64].strip()
+    if not clean_title:
+        return
+    session_service, should_close = _acquire_session_service()
     try:
         session = await session_service.get_session(
             app_name=_APP_NAME,
             user_id=_USER_ID,
             session_id=session_id,
         )
-        if session is not None:
-            await session_service.append_event(
-                session,
-                Event(
-                    invocation_id=Event.new_id(),
-                    author="system",
-                    actions=EventActions(state_delta={"title": title[:64]}),
-                ),
-            )
+        if session is None:
+            _PENDING_TITLES[session_id] = clean_title
+            return
+        await session_service.append_event(
+            session,
+            Event(
+                invocation_id=Event.new_id(),
+                author="system",
+                actions=EventActions(state_delta={"title": clean_title}),
+            ),
+        )
     finally:
-        await session_service.close()
+        if should_close:
+            await session_service.close()
 
 
 def rename_adk_session(session_id: str, title: str) -> None:

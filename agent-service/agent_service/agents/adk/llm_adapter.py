@@ -43,7 +43,7 @@ class AdkTurnRuntime:
     last_modified_by_call: dict[str, list[str]] = field(default_factory=dict)
     pending_tool_calls: list[dict] = field(default_factory=list)
     read_cache: dict[tuple[str, str, int, int], dict[str, Any]] = field(default_factory=dict)
-    search_cache: dict[tuple[str, str, str, bool], dict[str, Any]] = field(default_factory=dict)
+    search_cache: dict[tuple, dict[str, Any]] = field(default_factory=dict)
     search_count: int = 0
     error_status: Optional[str] = None
     error_message: Optional[str] = None
@@ -74,6 +74,35 @@ def register_runtime(runtime: AdkTurnRuntime) -> None:
     ev.clear()
     runtime.cancel_event = ev
     _RUNTIMES[runtime.session_id] = runtime
+
+
+_DISCOVERY_CACHE_SPECS: dict[str, tuple[tuple[str, Any], ...]] = {
+    "search_code": (("pattern", ""), ("sub_path", ""), ("glob", ""), ("fixed_strings", False)),
+    "search_symbol": (("symbol", ""), ("language", "")),
+    "find_files": (("pattern", ""), ("sub_path", "")),
+    "list_files": (("sub_path", ""), ("max_depth", 4)),
+    "get_file_symbols": (("file_path", ""),),
+}
+
+
+def discovery_cache_key(tool_name: str, args: dict[str, Any]) -> tuple | None:
+    """Build a canonical cache key for read-only discovery tools, or None if uncacheable."""
+    spec = _DISCOVERY_CACHE_SPECS.get(tool_name)
+    if spec is None:
+        return None
+    values = []
+    for key, default in spec:
+        val = args.get(key, default)
+        if val is None:
+            val = default
+        if isinstance(default, bool):
+            val = bool(val)
+        elif isinstance(default, int):
+            val = int(val)
+        else:
+            val = str(val)
+        values.append(val)
+    return (tool_name, *values)
 
 
 def get_runtime(session_id: str) -> Optional[AdkTurnRuntime]:
@@ -226,37 +255,89 @@ def _llm_request_to_openai(llm_request: LlmRequest) -> tuple[list[dict[str, Any]
     return messages, tools
 
 
+def _mask_old_tool_call(tc: dict[str, Any], max_chars: int) -> dict[str, Any]:
+    """Compact oversized older assistant tool-call payloads while keeping file identity."""
+    fn = tc.get("function")
+    if not isinstance(fn, dict):
+        return tc
+    raw_args = str(fn.get("arguments", "") or "")
+    if len(raw_args) <= max_chars:
+        return tc
+    name = str(fn.get("name", ""))
+    stub: dict[str, Any] = {"omitted": True, "tool": name, "chars": len(raw_args)}
+    try:
+        parsed = json.loads(raw_args)
+        if isinstance(parsed, dict) and parsed.get("file_path"):
+            stub["file_path"] = parsed["file_path"]
+    except Exception:
+        pass
+    return {**tc, "function": {**fn, "arguments": json.dumps(stub)}}
+
+
 def _mask_old_observations(messages: list[dict[str, Any]], *, keep_recent: int = 4, max_chars: int = 500) -> list[dict[str, Any]]:
-    """Compress bulky tool outputs older than the most recent `keep_recent` tool messages."""
+    """Compress bulky older tool outputs, oversized assistant write-call args, and stale user images/@file dumps."""
     tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    if len(tool_indices) <= keep_recent:
-        return messages
-    stale = set(tool_indices[:-keep_recent])
+    stale_tools = set(tool_indices[:-keep_recent]) if len(tool_indices) > keep_recent else set()
+
+    tc_assistant_indices = [
+        i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")
+    ]
+    stale_tc_assistants = (
+        set(tc_assistant_indices[:-keep_recent]) if len(tc_assistant_indices) > keep_recent else set()
+    )
+
+    user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    stale_users = set(user_indices[:-1]) if len(user_indices) > 1 else set()
+
     masked: list[dict[str, Any]] = []
     for idx, m in enumerate(messages):
-        if idx not in stale:
+        if idx in stale_tools:
+            raw = str(m.get("content", ""))
+            if len(raw) <= max_chars:
+                masked.append(m)
+                continue
+            summary = f"Earlier tool output ({len(raw)} chars) omitted to save context."
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    if "file" in parsed:
+                        summary = f"Earlier read/edit of {parsed['file']} ({len(raw)} chars) omitted."
+                    elif "files" in parsed and isinstance(parsed["files"], list):
+                        names = ", ".join(str(x.get("file", "")) for x in parsed["files"][:4])
+                        summary = f"Earlier batch read ({names}) omitted."
+                    elif "hits" in parsed:
+                        summary = f"Earlier search ({len(parsed['hits'])} hits) omitted."
+                    elif "command" in parsed:
+                        summary = f"Earlier command '{parsed['command']}' (exit {parsed.get('exit_code')}) omitted."
+            except Exception:
+                pass
+            masked.append({**m, "content": json.dumps({"omitted": True, "summary": summary})})
+        elif idx in stale_tc_assistants:
+            new_calls = [_mask_old_tool_call(tc, max_chars) for tc in m.get("tool_calls", [])]
+            masked.append({**m, "tool_calls": new_calls})
+        elif idx in stale_users:
+            content = m.get("content")
+            if isinstance(content, list):
+                text_parts = [
+                    str(b.get("text", ""))
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ]
+                had_images = any(
+                    isinstance(b, dict) and b.get("type") == "image_url" for b in content
+                )
+                combined = "\n".join(t for t in text_parts if t)
+                if len(combined) > 2500:
+                    combined = combined[:2000] + "\n... [earlier context omitted]"
+                if had_images:
+                    combined = f"{combined}\n[Earlier attached image omitted]".strip()
+                masked.append({**m, "content": combined or "[Earlier attached image omitted]"})
+            elif isinstance(content, str) and len(content) > 2500:
+                masked.append({**m, "content": content[:2000] + "\n... [earlier context omitted]"})
+            else:
+                masked.append(m)
+        else:
             masked.append(m)
-            continue
-        raw = str(m.get("content", ""))
-        if len(raw) <= max_chars:
-            masked.append(m)
-            continue
-        summary = f"Earlier tool output ({len(raw)} chars) omitted to save context."
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                if "file" in parsed:
-                    summary = f"Earlier read/edit of {parsed['file']} ({len(raw)} chars) omitted."
-                elif "files" in parsed and isinstance(parsed["files"], list):
-                    names = ", ".join(str(x.get("file", "")) for x in parsed["files"][:4])
-                    summary = f"Earlier batch read ({names}) omitted."
-                elif "hits" in parsed:
-                    summary = f"Earlier search ({len(parsed['hits'])} hits) omitted."
-                elif "command" in parsed:
-                    summary = f"Earlier command '{parsed['command']}' (exit {parsed.get('exit_code')}) omitted."
-        except Exception:
-            pass
-        masked.append({**m, "content": json.dumps({"omitted": True, "summary": summary})})
     return masked
 
 

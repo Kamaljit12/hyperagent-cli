@@ -13,14 +13,14 @@ from ..ide.graph import _compute_context_info
 from .runner import (
     _APP_NAME,
     _USER_ID,
-    _create_session_service,
+    _acquire_session_service,
     _run_coro,
     _session_messages_for_context,
 )
 
 
 async def _compact_adk_session_async(session_id: str, llm_profile: str = "default") -> dict:
-    session_service = _create_session_service()
+    session_service, should_close = _acquire_session_service()
     try:
         session = await session_service.get_session(
             app_name=_APP_NAME,
@@ -108,7 +108,8 @@ async def _compact_adk_session_async(session_id: str, llm_profile: str = "defaul
             "budget": budget.summary(),
         }
     finally:
-        await session_service.close()
+        if should_close:
+            await session_service.close()
 
 
 def compact_adk_session(session_id: str, llm_profile: str = "default") -> dict:

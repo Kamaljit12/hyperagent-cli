@@ -41,20 +41,89 @@ def _quiet_interrupt_hook(exc_type, exc_value, exc_tb) -> None:
 
 sys.excepthook = _quiet_interrupt_hook
 
-import git
-import httpx
+_HEAVY_LOADED = False
+_LAZY_EXPORTS = {
+    "git",
+    "httpx",
+    "compact_ide_session",
+    "delete_ide_session",
+    "get_ide_session_info",
+    "list_ide_sessions",
+    "rename_ide_session",
+    "request_ide_cancel",
+    "resume_ide_approval",
+    "run_ide_turn",
+    "EXEC_TOOLS",
+    "WRITE_TOOLS",
+    "cleanup_snapshots",
+    "get_diff",
+    "list_files",
+    "rollback",
+    "safe_repo_path",
+    "apply_search_replace_edits",
+    "auto_detect_verifier_commands",
+}
 
-from .agents.ide import (
-    compact_ide_session,
-    delete_ide_session,
-    get_ide_session_info,
-    list_ide_sessions,
-    rename_ide_session,
-    request_ide_cancel,
-    resume_ide_approval,
-    run_ide_turn,
-)
-from .agents.ide.tools_registry import EXEC_TOOLS, WRITE_TOOLS
+
+def _ensure_heavy_imports() -> None:
+    """Lazily load ADK/LangGraph/Git/HTTPX modules after fast CLI arg parsing/startup."""
+    global _HEAVY_LOADED
+    if _HEAVY_LOADED:
+        return
+    import git as _git
+    import httpx as _httpx
+    from .agents.ide import (
+        compact_ide_session as _compact_ide_session,
+        delete_ide_session as _delete_ide_session,
+        get_ide_session_info as _get_ide_session_info,
+        list_ide_sessions as _list_ide_sessions,
+        rename_ide_session as _rename_ide_session,
+        request_ide_cancel as _request_ide_cancel,
+        resume_ide_approval as _resume_ide_approval,
+        run_ide_turn as _run_ide_turn,
+    )
+    from .agents.ide.tools_registry import EXEC_TOOLS as _EXEC_TOOLS, WRITE_TOOLS as _WRITE_TOOLS
+    from .tools import (
+        cleanup_snapshots as _cleanup_snapshots,
+        get_diff as _get_diff,
+        list_files as _list_files,
+        rollback as _rollback,
+        safe_repo_path as _safe_repo_path,
+    )
+    from .tools.ide_tools import apply_search_replace_edits as _apply_search_replace_edits
+    from .tools.verifier import auto_detect_verifier_commands as _auto_detect_verifier_commands
+
+    globals().update({
+        "git": _git,
+        "httpx": _httpx,
+        "compact_ide_session": _compact_ide_session,
+        "delete_ide_session": _delete_ide_session,
+        "get_ide_session_info": _get_ide_session_info,
+        "list_ide_sessions": _list_ide_sessions,
+        "rename_ide_session": _rename_ide_session,
+        "request_ide_cancel": _request_ide_cancel,
+        "resume_ide_approval": _resume_ide_approval,
+        "run_ide_turn": _run_ide_turn,
+        "EXEC_TOOLS": _EXEC_TOOLS,
+        "WRITE_TOOLS": _WRITE_TOOLS,
+        "cleanup_snapshots": _cleanup_snapshots,
+        "get_diff": _get_diff,
+        "list_files": _list_files,
+        "rollback": _rollback,
+        "safe_repo_path": _safe_repo_path,
+        "apply_search_replace_edits": _apply_search_replace_edits,
+        "auto_detect_verifier_commands": _auto_detect_verifier_commands,
+    })
+    _HEAVY_LOADED = True
+
+
+def __getattr__(name: str):
+    if name in _LAZY_EXPORTS:
+        _ensure_heavy_imports()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 from .config import settings
 from .llm.profile_store import (
     BudgetConfig,
@@ -63,9 +132,6 @@ from .llm.profile_store import (
     get as get_profile,
     save as save_profile,
 )
-from .tools import cleanup_snapshots, get_diff, list_files, rollback, safe_repo_path
-from .tools.ide_tools import apply_search_replace_edits
-from .tools.verifier import auto_detect_verifier_commands
 
 try:
     from rich import box
@@ -152,6 +218,7 @@ def _print_diff(diff_text: str) -> None:
 
 
 def _fetch_ollama_models(base_url: str) -> list[str]:
+    _ensure_heavy_imports()
     url = base_url.rstrip("/") + "/api/tags"
     try:
         resp = httpx.get(url, timeout=3.0)
@@ -267,6 +334,7 @@ def _print_banner(
 ) -> None:
     branch = "detached"
     try:
+        _ensure_heavy_imports()
         branch = git.Repo(workspace_path).active_branch.name
     except Exception:
         pass
@@ -411,6 +479,7 @@ def _format_cli_error(raw: str) -> str:
 
 def _preview_tool_diff(workspace_path: str, name: str, args: dict) -> str:
     """Build a unified diff preview for search_replace, replace_lines, and create_file."""
+    _ensure_heavy_imports()
     if name == "search_replace":
         try:
             fp = safe_repo_path(workspace_path, args.get("file_path", ""))
@@ -738,6 +807,7 @@ def _render_approval_card(
 
 def _collect_workspace_file_diffs(workspace_path: str, file_filter: str = "") -> list[dict]:
     """Collect per-file unified diffs from git (tracked + untracked) or .snap backups."""
+    _ensure_heavy_imports()
     items: list[dict] = []
     root = Path(workspace_path).resolve()
 
@@ -1275,6 +1345,7 @@ def _handle_approval(
     policy: str = "safe",
     engine: Optional[str] = None,
 ) -> tuple[dict, str]:
+    _ensure_heavy_imports()
     current_policy = policy
     use_interactive_ptk = _HAS_PTK and sys.stdin.isatty() and sys.stdout.isatty()
 
@@ -1420,6 +1491,7 @@ def _handle_approval(
 
 
 def _init_project_doc(workspace_path: str) -> None:
+    _ensure_heavy_imports()
     target = Path(workspace_path) / "HYPERAGENT.md"
     if target.exists():
         _print("HYPERAGENT.md already exists.", style="yellow")
@@ -1456,6 +1528,12 @@ def _init_project_doc(workspace_path: str) -> None:
         "- Keep changes minimal, tested, and consistent with existing patterns.\n"
     )
     target.write_text(content, encoding="utf-8")
+    try:
+        from .agents.adk.agents import invalidate_workspace_cache
+
+        invalidate_workspace_cache(workspace_path)
+    except Exception:
+        pass
     _print(f"Created {target}", style="green")
 
 
@@ -1593,6 +1671,7 @@ if _HAS_PTK:
                 out_prefix = "@"
 
             try:
+                _ensure_heavy_imports()
                 for e in list_files(self.workspace_path, max_depth=3, max_results=200):
                     etype = e["type"]
                     epath = e["path"]
@@ -1662,6 +1741,7 @@ def _run_cli() -> None:
 
     workspace_path = str(Path(args.path).resolve())
     profile_name = args.profile
+    _ensure_heavy_imports()
 
     try:
         if args.provider and args.model:
@@ -2231,6 +2311,15 @@ def main() -> None:
         try:
             print("\nBye!", flush=True)
         except BaseException:
+            pass
+    finally:
+        try:
+            from .tools.editor import prune_snapshot_dir
+            from .tools.ide_tools import stop_all_background_commands
+
+            stop_all_background_commands()
+            prune_snapshot_dir()
+        except Exception:
             pass
 
 

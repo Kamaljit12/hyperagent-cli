@@ -2,11 +2,13 @@
 Interactive IDE tools: safe_repo_path, list_files, search_replace, and run_command.
 """
 
+import atexit
 import difflib
 import logging
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import time
@@ -15,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .editor import _snapshot_path, _validate_syntax
-from .verifier import _safe_env
+from .verifier import _kill_process_tree, _run_isolated_subprocess, _safe_env
 
 log = logging.getLogger(__name__)
 
@@ -187,6 +189,36 @@ def _locate_unique_block(original: str, old_text: str) -> tuple[str, str]:
     raise ValueError(msg)
 
 
+def _first_nonempty_indent(text: str) -> str:
+    for line in text.splitlines():
+        if line.strip():
+            return line[: len(line) - len(line.lstrip(" \t"))]
+    return ""
+
+
+def _reindent_replacement(matched: str, old_text: str, new_text: str) -> str:
+    """Adjust new_text base indentation when Pass-4 stripped match bridged an indent delta."""
+    m_indent = _first_nonempty_indent(matched)
+    o_indent = _first_nonempty_indent(old_text)
+    if m_indent == o_indent:
+        return new_text
+    n_indent = _first_nonempty_indent(new_text)
+    if n_indent and n_indent != o_indent and n_indent.startswith(m_indent):
+        return new_text
+
+    out_lines: list[str] = []
+    for line in new_text.splitlines(keepends=True):
+        if not line.strip():
+            out_lines.append(line)
+            continue
+        if o_indent and line.startswith(o_indent):
+            line = line[len(o_indent) :]
+        if not line.startswith(m_indent):
+            line = m_indent + line
+        out_lines.append(line)
+    return "".join(out_lines)
+
+
 def apply_search_replace_edits(original: str, edits: list[dict]) -> str:
     """Apply one or more {old_text, new_text} edits sequentially in memory."""
     if not edits:
@@ -199,12 +231,17 @@ def apply_search_replace_edits(original: str, edits: list[dict]) -> str:
             matched, eol = _locate_unique_block(working, old_t)
         except ValueError as exc:
             raise ValueError(f"Edit #{idx + 1}: {exc}" if len(edits) > 1 else str(exc)) from exc
+        adjusted_new = _reindent_replacement(matched, old_t, new_t)
         if eol == "\r\n":
-            working = working.replace("\r\n", "\n").replace(matched, new_t.replace("\r\n", "\n"), 1).replace("\n", "\r\n")
+            working = (
+                working.replace("\r\n", "\n")
+                .replace(matched, adjusted_new.replace("\r\n", "\n"), 1)
+                .replace("\n", "\r\n")
+            )
         elif eol == "\n":
-            working = working.replace("\r\n", "\n").replace(matched, new_t.replace("\r\n", "\n"), 1)
+            working = working.replace("\r\n", "\n").replace(matched, adjusted_new.replace("\r\n", "\n"), 1)
         else:
-            working = working.replace(matched, new_t, 1)
+            working = working.replace(matched, adjusted_new, 1)
     return working
 
 
@@ -272,62 +309,43 @@ class CommandResult:
         }
 
 
+def _parse_command_args(command: str) -> list[str]:
+    has_shell_ops = any(op in command for op in ("|", "&&", "||", ";", ">", "<"))
+    if has_shell_ops:
+        return (
+            ["powershell.exe", "-NoLogo", "-Command", command]
+            if os.name == "nt"
+            else ["/bin/bash", "-lc", command]
+        )
+    if os.name == "nt":
+        raw_args = shlex.split(command, posix=False)
+        return [
+            a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a
+            for a in raw_args
+        ]
+    return shlex.split(command)
+
+
 def run_command(
     repo_path: str | Path,
     command: str,
     timeout: int = 120,
 ) -> CommandResult:
     """
-    Execute a command inside repo_path with stripped secrets and a strict timeout.
+    Execute a command inside repo_path with stripped secrets, detached stdin, and a strict timeout.
     """
     root = Path(repo_path).resolve()
     if not command.strip():
         raise ValueError("Command must not be empty")
 
-    has_shell_ops = any(op in command for op in ("|", "&&", "||", ";", ">", "<"))
-    if has_shell_ops:
-        args = (
-            ["powershell.exe", "-NoLogo", "-Command", command]
-            if os.name == "nt"
-            else ["/bin/bash", "-lc", command]
-        )
-    elif os.name == "nt":
-        raw_args = shlex.split(command, posix=False)
-        args = [
-            a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a
-            for a in raw_args
-        ]
-    else:
-        args = shlex.split(command)
-    try:
-        proc = subprocess.run(
-            args,
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=_safe_env(),
-        )
-        return CommandResult(
-            command=command,
-            exit_code=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-        )
-    except subprocess.TimeoutExpired:
-        return CommandResult(
-            command=command,
-            exit_code=-1,
-            stdout="",
-            stderr=f"TIMEOUT: command exceeded {timeout}s",
-        )
-    except FileNotFoundError as exc:
-        return CommandResult(
-            command=command,
-            exit_code=127,
-            stdout="",
-            stderr=f"Command not found: {exc}",
-        )
+    args = _parse_command_args(command)
+    exit_code, stdout, stderr = _run_isolated_subprocess(args, root, timeout, _safe_env())
+    return CommandResult(
+        command=command,
+        exit_code=exit_code,
+        stdout=stdout,
+        stderr=stderr,
+    )
 
 
 _BG_PROCS: dict[str, subprocess.Popen] = {}
@@ -350,29 +368,16 @@ def start_background_command(repo_path: str | Path, command: str) -> dict:
     if not command.strip():
         raise ValueError("Command must not be empty")
 
-    has_shell_ops = any(op in command for op in ("|", "&&", "||", ";", ">", "<"))
-    if has_shell_ops:
-        args = (
-            ["powershell.exe", "-NoLogo", "-Command", command]
-            if os.name == "nt"
-            else ["/bin/bash", "-lc", command]
-        )
-    elif os.name == "nt":
-        raw_args = shlex.split(command, posix=False)
-        args = [
-            a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a
-            for a in raw_args
-        ]
-    else:
-        args = shlex.split(command)
-
+    args = _parse_command_args(command)
     proc = subprocess.Popen(
         args,
         cwd=root,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         env=_safe_env(),
+        start_new_session=(os.name != "nt"),
     )
     time.sleep(0.6)
     rc = proc.poll()
@@ -400,13 +405,30 @@ def start_background_command(repo_path: str | Path, command: str) -> dict:
 
 
 def stop_background_command(job_id: str) -> dict:
-    """Stop a previously started local background command."""
+    """Stop a previously started local background command and its process group."""
     proc = _BG_PROCS.pop(job_id, None)
     if proc is None:
         return {"ok": False, "error": f"Background job '{job_id}' not found"}
+    if os.name != "nt":
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            proc.wait(timeout=5)
+            return {"ok": True, "job_id": job_id, "stopped": True}
+        except Exception:
+            _kill_process_tree(proc)
+            return {"ok": True, "job_id": job_id, "stopped": True}
     try:
         proc.terminate()
         proc.wait(timeout=5)
     except Exception:
         proc.kill()
     return {"ok": True, "job_id": job_id, "stopped": True}
+
+
+def stop_all_background_commands() -> None:
+    """Terminate all tracked background commands on process shutdown."""
+    for job_id in list(_BG_PROCS):
+        stop_background_command(job_id)
+
+
+atexit.register(stop_all_background_commands)

@@ -14,7 +14,7 @@ from typing import Any
 from google.adk.tools.tool_context import ToolContext
 
 from ..ide.tools_registry import execute_ide_tool
-from .llm_adapter import get_runtime
+from .llm_adapter import discovery_cache_key, get_runtime
 
 
 async def _exec_tool(name: str, args: dict[str, Any], tool_context: ToolContext) -> dict[str, Any]:
@@ -60,6 +60,7 @@ async def _exec_tool(name: str, args: dict[str, Any], tool_context: ToolContext)
         if rt is not None:
             for k in [k for k in rt.read_cache if k[1] in modified]:
                 rt.read_cache.pop(k, None)
+            rt.search_cache.clear()
 
     if rt and tool_context.function_call_id:
         rt.last_modified_by_call[tool_context.function_call_id] = list(modified)
@@ -70,22 +71,19 @@ async def _exec_tool(name: str, args: dict[str, Any], tool_context: ToolContext)
     except json.JSONDecodeError:
         out = {"output": result_str}
 
-    if name == "read_file_lines" and rt is not None and "error" not in out:
-        cache_key = (
-            workspace_path,
-            str(args.get("file_path", "")),
-            int(args.get("start_line", 1)),
-            int(args.get("end_line", 400)),
-        )
-        rt.read_cache[cache_key] = dict(out)
-    if name == "search_code" and rt is not None and "error" not in out:
-        s_key = (
-            str(args.get("pattern", "")),
-            str(args.get("sub_path", "") or ""),
-            str(args.get("glob", "") or ""),
-            bool(args.get("fixed_strings", False)),
-        )
-        rt.search_cache[s_key] = dict(out)
+    if rt is not None and "error" not in out:
+        if name == "read_file_lines":
+            cache_key = (
+                workspace_path,
+                str(args.get("file_path", "")),
+                int(args.get("start_line", 1)),
+                int(args.get("end_line", 400)),
+            )
+            rt.read_cache[cache_key] = dict(out)
+        else:
+            d_key = discovery_cache_key(name, args)
+            if d_key is not None:
+                rt.search_cache[d_key] = dict(out)
     return out
 
 
@@ -93,13 +91,13 @@ async def list_files(
     tool_context: ToolContext,
     sub_path: str = "",
     max_depth: int = 4,
+    pattern: str = "",
 ) -> dict[str, Any]:
-    """List files and directories in the workspace (or an allowed path)."""
-    return await _exec_tool(
-        "list_files",
-        {"sub_path": sub_path, "max_depth": max_depth},
-        tool_context,
-    )
+    """List files/dirs in workspace, or match files by glob/substring via `pattern`."""
+    args: dict[str, Any] = {"sub_path": sub_path, "max_depth": max_depth}
+    if pattern:
+        args["pattern"] = pattern
+    return await _exec_tool("list_files", args, tool_context)
 
 
 async def find_files(
@@ -339,13 +337,10 @@ async def web_fetch(
 
 EXPLORER_TOOLS = [
     list_files,
-    find_files,
     search_code,
-    search_symbol,
     read_file_lines,
     read_files,
     get_file_symbols,
-    get_repo_outline,
     git_status,
     git_log,
     git_diff,
@@ -354,10 +349,8 @@ EXPLORER_TOOLS = [
 ]
 
 ARCHITECT_TOOLS = [
-    read_file_lines,
     read_files,
     get_file_symbols,
-    get_repo_outline,
     git_status,
     git_diff,
     update_steps,
@@ -365,14 +358,9 @@ ARCHITECT_TOOLS = [
 
 CODER_TOOLS = [
     list_files,
-    find_files,
     search_code,
-    search_symbol,
-    read_file_lines,
     read_files,
-    get_file_symbols,
     search_replace,
-    replace_lines,
     create_file,
     create_dir,
     move_file,
@@ -386,30 +374,22 @@ VERIFIER_TOOLS = [
     stop_background_command,
     git_status,
     git_diff,
-    read_file_lines,
     read_files,
-    search_code,
-    list_files,
     update_steps,
 ]
 
 EDIT_MODE_TOOLS = [
     list_files,
-    find_files,
     search_code,
-    search_symbol,
     read_file_lines,
     read_files,
     get_file_symbols,
-    get_repo_outline,
     git_status,
-    git_log,
     git_diff,
     web_search,
     web_fetch,
     update_steps,
     search_replace,
-    replace_lines,
     create_file,
     create_dir,
     move_file,
@@ -417,3 +397,25 @@ EDIT_MODE_TOOLS = [
 ]
 
 AGENT_MODE_TOOLS = EDIT_MODE_TOOLS + [verify_project, run_command, stop_background_command]
+
+# Lean direct-execution toolbelt for HyperOrchestrator when sub-agents are also attached
+ORCHESTRATOR_EDIT_TOOLS = [
+    list_files,
+    search_code,
+    read_files,
+    update_steps,
+    search_replace,
+    create_file,
+    create_dir,
+    move_file,
+    delete_file,
+    git_diff,
+    web_search,
+    web_fetch,
+]
+
+ORCHESTRATOR_AGENT_TOOLS = ORCHESTRATOR_EDIT_TOOLS + [
+    verify_project,
+    run_command,
+    stop_background_command,
+]

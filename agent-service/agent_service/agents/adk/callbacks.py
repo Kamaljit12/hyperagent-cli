@@ -14,10 +14,11 @@ from ..ide.tools_registry import (
     is_outside_workspace,
     requires_approval,
 )
-from .llm_adapter import get_runtime
+from .llm_adapter import discovery_cache_key, get_runtime
 
 _DELEGATION_TOOLS = {"transfer_to_agent", "explorer", "architect", "coder", "verifier"}
 _MAX_SEARCHES_PER_TURN = 6
+_SEARCH_COUNTED_TOOLS = {"search_code", "search_symbol", "find_files"}
 
 
 def before_tool_callback(
@@ -48,27 +49,26 @@ def before_tool_callback(
             })
         return None
 
-    if tool.name == "search_code" and runtime is not None:
-        s_key = (
-            str(args.get("pattern", "")),
-            str(args.get("sub_path", "") or ""),
-            str(args.get("glob", "") or ""),
-            bool(args.get("fixed_strings", False)),
-        )
-        if s_key in runtime.search_cache:
-            cached = dict(runtime.search_cache[s_key])
-            cached["note"] = "Duplicate search in this turn; use existing results or read/edit the target files directly."
-            return cached
-        runtime.search_count += 1
-        if runtime.search_count > _MAX_SEARCHES_PER_TURN and runtime.read_cache:
-            return {
-                "hits": [],
-                "note": (
-                    f"Search limit ({_MAX_SEARCHES_PER_TURN}) reached for this turn. "
-                    "You already read target files—proceed directly to editing with search_replace/create_file "
-                    "or read remaining lines with read_file_lines."
-                ),
-            }
+    if runtime is not None:
+        cache_key = discovery_cache_key(tool.name, args)
+        if cache_key is not None:
+            if cache_key in runtime.search_cache:
+                cached = dict(runtime.search_cache[cache_key])
+                cached["note"] = (
+                    f"Duplicate {tool.name} call in this turn; reuse earlier results or read/edit target files."
+                )
+                return cached
+            if tool.name in _SEARCH_COUNTED_TOOLS:
+                runtime.search_count += 1
+                if runtime.search_count > _MAX_SEARCHES_PER_TURN:
+                    empty_key = "files" if tool.name == "find_files" else "hits"
+                    return {
+                        empty_key: [],
+                        "note": (
+                            f"Search limit ({_MAX_SEARCHES_PER_TURN}) reached for this turn. "
+                            "Proceed directly to reading target files with read_files/read_file_lines or editing."
+                        ),
+                    }
 
     workspace_path = str(state.get("workspace_path", ""))
     policy: ApprovalPolicy = state.get("approval_policy", "safe")  # type: ignore[assignment]
@@ -139,6 +139,10 @@ def after_tool_callback(
     if runtime:
         fc_id = tool_context.function_call_id or ""
         modified = runtime.last_modified_by_call.pop(fc_id, [])
+        if modified and tool.name in {"create_file", "create_dir", "move_file", "delete_file"}:
+            from .agents import invalidate_workspace_cache
+
+            invalidate_workspace_cache(str(tool_context.state.get("workspace_path", "")))
         runtime.emit({
             "type": "tool_end",
             "name": tool.name,

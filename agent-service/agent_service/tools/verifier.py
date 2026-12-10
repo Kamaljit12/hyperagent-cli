@@ -10,8 +10,12 @@ No arbitrary shell strings from the LLM are executed.
 
 import json
 import logging
+import os
 import shlex
+import shutil
+import signal
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -96,37 +100,17 @@ def run(
         )
 
     log.info("Running verifier command: %s", command)
-
-    try:
-        result = subprocess.run(
-            shlex.split(command),
-            cwd=path,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=_safe_env(),
-        )
-        return VerifyResult(
-            command=command,
-            exit_code=result.returncode,
-            stdout=result.stdout,
-            stderr=result.stderr,
-        )
-    except subprocess.TimeoutExpired:
+    exit_code, stdout, stderr = _run_isolated_subprocess(
+        shlex.split(command), path, timeout, _safe_env()
+    )
+    if exit_code == -1:
         log.warning("Command timed out after %ds: %s", timeout, command)
-        return VerifyResult(
-            command=command,
-            exit_code=-1,
-            stdout="",
-            stderr=f"TIMEOUT: command exceeded {timeout}s",
-        )
-    except FileNotFoundError as exc:
-        return VerifyResult(
-            command=command,
-            exit_code=127,
-            stdout="",
-            stderr=f"Command not found: {exc}",
-        )
+    return VerifyResult(
+        command=command,
+        exit_code=exit_code,
+        stdout=stdout,
+        stderr=stderr,
+    )
 
 
 def run_all(
@@ -150,7 +134,6 @@ def run_all(
 
 def _safe_env() -> dict:
     """Return a minimal environment (inherits PATH, strips secrets)."""
-    import os
     env = dict(os.environ)
     for key in list(env.keys()):
         if any(word in key.upper() for word in ("SECRET", "TOKEN", "PASSWORD", "KEY", "CREDENTIAL")):
@@ -158,11 +141,66 @@ def _safe_env() -> dict:
     return env
 
 
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Terminate/kill a subprocess and its process group cleanly."""
+    if os.name != "nt":
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            return
+        except (ProcessLookupError, OSError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _run_isolated_subprocess(
+    args: list[str],
+    cwd: Path,
+    timeout: int,
+    env: dict | None = None,
+) -> tuple[int, str, str]:
+    """Run a command with stdin detached and process-group kill on timeout."""
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env if env is not None else _safe_env(),
+            start_new_session=(os.name != "nt"),
+        )
+    except FileNotFoundError as exc:
+        return 127, "", f"Command not found: {exc}"
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout or "", stderr or ""
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        return -1, "", f"TIMEOUT: command exceeded {timeout}s"
+
+
+def _repo_venv_tool(root: Path, tool_name: str) -> Path | None:
+    """Return executable path for a tool inside the target repo's .venv or venv, if present."""
+    bin_dir = "Scripts" if os.name == "nt" else "bin"
+    exe = f"{tool_name}.exe" if os.name == "nt" else tool_name
+    for venv_name in (".venv", "venv"):
+        candidate = root / venv_name / bin_dir / exe
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def auto_detect_verifier_commands(repo_path: str | Path) -> list[str]:
     """Detect appropriate lint/typecheck/test commands for a repository."""
-    import shutil
-    import sys
-
     root = Path(repo_path)
     cfg = root / "project.verifier.json"
     if cfg.is_file():
@@ -172,9 +210,21 @@ def auto_detect_verifier_commands(repo_path: str | Path) -> list[str]:
 
     detected: list[str] = []
     if (root / "pyproject.toml").is_file() or (root / "pytest.ini").is_file() or (root / "tests").is_dir():
-        if shutil.which("ruff"):
+        venv_ruff = _repo_venv_tool(root, "ruff")
+        if venv_ruff:
+            detected.append(f"{shlex.quote(str(venv_ruff))} check .")
+        elif shutil.which("ruff"):
             detected.append("ruff check .")
-        detected.append(f"{sys.executable} -m pytest -q" if (root / "tests").is_dir() else "pytest")
+
+        venv_pytest = _repo_venv_tool(root, "pytest")
+        if venv_pytest:
+            detected.append(f"{shlex.quote(str(venv_pytest))} -q")
+        elif (root / "uv.lock").is_file() and shutil.which("uv"):
+            detected.append("uv run pytest -q")
+        elif (root / "tests").is_dir():
+            detected.append(f"{shlex.quote(sys.executable)} -m pytest -q")
+        else:
+            detected.append("pytest")
 
     pkg = root / "package.json"
     if pkg.is_file():
@@ -212,44 +262,19 @@ def verify_project(
 
     results_out: list[dict] = []
     all_passed = True
+    env = _safe_env()
     for cmd in cmds:
-        try:
-            proc = subprocess.run(
-                shlex.split(cmd),
-                cwd=root,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=_safe_env(),
-            )
-            passed = proc.returncode == 0
-            tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2500:]
-            results_out.append({
-                "command": cmd,
-                "exit_code": proc.returncode,
-                "passed": passed,
-                "output_tail": tail,
-            })
-            if not passed:
-                all_passed = False
-                break
-        except subprocess.TimeoutExpired:
+        exit_code, stdout, stderr = _run_isolated_subprocess(shlex.split(cmd), root, timeout, env)
+        passed = exit_code == 0
+        tail = (stdout + "\n" + stderr).strip()[-2500:]
+        results_out.append({
+            "command": cmd,
+            "exit_code": exit_code,
+            "passed": passed,
+            "output_tail": tail,
+        })
+        if not passed:
             all_passed = False
-            results_out.append({
-                "command": cmd,
-                "exit_code": -1,
-                "passed": False,
-                "output_tail": f"TIMEOUT: command exceeded {timeout}s",
-            })
-            break
-        except FileNotFoundError as exc:
-            all_passed = False
-            results_out.append({
-                "command": cmd,
-                "exit_code": 127,
-                "passed": False,
-                "output_tail": f"Command not found: {exc}",
-            })
             break
 
     return {

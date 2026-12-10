@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import shutil
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Literal
@@ -509,12 +510,21 @@ def requires_approval(
     return True
 
 
+_WEB_CACHE_TTL_SECONDS = 300.0
+_WEB_CACHE: dict[tuple[str, str, int], tuple[float, object]] = {}
+
+
 def _exec_web_search(query: str, max_results: int = 5) -> list[dict]:
-    """Free DuckDuckGo web search (HTML results with Instant Answer JSON fallback)."""
+    """Free DuckDuckGo web search (HTML results with Instant Answer JSON fallback + TTL cache)."""
     q = query.strip()
     if not q:
         return []
     limit = max(1, min(int(max_results or 5), 10))
+    cache_key = ("search", q.lower(), limit)
+    cached = _WEB_CACHE.get(cache_key)
+    if cached and (time.monotonic() - cached[0]) < _WEB_CACHE_TTL_SECONDS:
+        return list(cached[1])  # type: ignore[arg-type]
+
     headers = {"User-Agent": "Mozilla/5.0 (compatible; HyperAgent/1.0)"}
     results: list[dict] = []
 
@@ -523,10 +533,12 @@ def _exec_web_search(query: str, max_results: int = 5) -> list[dict]:
             "https://html.duckduckgo.com/html/",
             data={"q": q},
             headers=headers,
-            timeout=10.0,
+            timeout=6.0,
             follow_redirects=True,
         )
-        if resp.status_code == 200:
+        body_low = resp.text.lower() if resp.status_code == 200 else ""
+        challenged = any(m in body_low for m in ("anomaly.js", "cf-chl-", "g-recaptcha"))
+        if resp.status_code == 200 and not challenged:
             blocks = re.findall(
                 r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>.*?'
                 r'(?:<a[^>]*class="result__snippet"[^>]*>(.*?)</a>|<div[^>]*class="result__snippet"[^>]*>(.*?)</div>)',
@@ -550,7 +562,7 @@ def _exec_web_search(query: str, max_results: int = 5) -> list[dict]:
                 "https://api.duckduckgo.com/",
                 params={"q": q, "format": "json", "no_html": "1", "skip_disambig": "1"},
                 headers=headers,
-                timeout=8.0,
+                timeout=5.0,
             ).json()
             if ia.get("AbstractText"):
                 results.append({
@@ -568,7 +580,12 @@ def _exec_web_search(query: str, max_results: int = 5) -> list[dict]:
         except Exception as exc:
             log.debug("DuckDuckGo Instant Answer fallback failed: %s", exc)
 
-    return results[:limit]
+    out = results[:limit]
+    if out:
+        if len(_WEB_CACHE) >= 64:
+            _WEB_CACHE.pop(next(iter(_WEB_CACHE)))
+        _WEB_CACHE[cache_key] = (time.monotonic(), out)
+    return out
 
 
 def _is_blocked_host(hostname: str) -> bool:
@@ -583,16 +600,22 @@ def _is_blocked_host(hostname: str) -> bool:
 
 
 def _exec_web_fetch(url: str, max_chars: int = 8000) -> dict:
-    """Fetch a public http/https URL and return cleaned readable text."""
-    parsed = urllib.parse.urlparse(url.strip())
+    """Fetch a public http/https URL and return cleaned readable text (with TTL cache)."""
+    clean_url = url.strip()
+    parsed = urllib.parse.urlparse(clean_url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"Invalid URL: {url}")
     if _is_blocked_host(parsed.hostname):
         raise ValueError(f"Blocked private/local host: {parsed.hostname}")
 
     limit = max(500, min(int(max_chars or 8000), 20000))
+    cache_key = ("fetch", clean_url, limit)
+    cached = _WEB_CACHE.get(cache_key)
+    if cached and (time.monotonic() - cached[0]) < _WEB_CACHE_TTL_SECONDS:
+        return dict(cached[1])  # type: ignore[arg-type]
+
     headers = {"User-Agent": "Mozilla/5.0 (compatible; HyperAgent/1.0)"}
-    resp = httpx.get(url.strip(), headers=headers, timeout=12.0, follow_redirects=True)
+    resp = httpx.get(clean_url, headers=headers, timeout=10.0, follow_redirects=True)
     resp.raise_for_status()
 
     raw = resp.text
@@ -607,12 +630,38 @@ def _exec_web_fetch(url: str, max_chars: int = 8000) -> dict:
     )
     cleaned = re.sub(r"<[^>]+>", " ", cleaned)
     cleaned = html.unescape(re.sub(r"\s+", " ", cleaned)).strip()
-    return {
+    out = {
         "url": str(resp.url),
         "status_code": resp.status_code,
         "title": title,
         "content": cleaned[:limit],
     }
+    if len(_WEB_CACHE) >= 64:
+        _WEB_CACHE.pop(next(iter(_WEB_CACHE)))
+    _WEB_CACHE[cache_key] = (time.monotonic(), out)
+    return out
+
+
+def _read_file_slice(fp: Path, display_path: str, start: int, end: int) -> dict:
+    """Read an inclusive 1-indexed line slice with compact line-number prefixes."""
+    all_lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+    total_lines = len(all_lines)
+    slice_lines = all_lines[start - 1 : end]
+    numbered = "\n".join(f"{idx}| {line}" for idx, line in enumerate(slice_lines, start=start))
+    payload: dict = {
+        "file": display_path,
+        "start_line": start,
+        "end_line": min(end, total_lines),
+        "total_lines": total_lines,
+        "truncated": total_lines > end,
+        "content": numbered,
+    }
+    if total_lines > end:
+        payload["next_hint"] = (
+            f"Truncated at line {end} of {total_lines}. "
+            f"Call read_file_lines(file_path='{display_path}', start_line={end + 1}, end_line={min(total_lines, end + 400)}) to read the rest."
+        )
+    return payload
 
 
 def execute_ide_tool(
@@ -630,14 +679,28 @@ def execute_ide_tool(
     changed_files: list[str] = []
     try:
         if tool_name == "list_files":
-            sub = args.get("sub_path", "")
+            sub = str(args.get("sub_path", "") or "")
+            pat = str(args.get("pattern", "") or "").strip()
             resolved_sub = str(_resolve_target_path(workspace_path, sub, allow_external_paths)) if sub else ""
             entries = list_files(
                 workspace_path,
                 sub_path=resolved_sub,
-                max_depth=int(args.get("max_depth", 4)),
+                max_depth=int(args.get("max_depth", 8 if pat else 4)),
+                max_results=500 if pat else 500,
                 allow_outside=allow_external_paths,
             )
+            if pat:
+                matched = []
+                for e in entries:
+                    if e.get("type") != "file":
+                        continue
+                    rel = e["path"]
+                    name = rel.rsplit("/", 1)[-1]
+                    if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(name, pat) or (pat.lower() in rel.lower()):
+                        matched.append(rel)
+                        if len(matched) >= 100:
+                            break
+                return json.dumps({"files": matched, "count": len(matched)}), changed_files
             return json.dumps({"entries": entries[:200]}), changed_files
 
         if tool_name == "find_files":
@@ -698,27 +761,13 @@ def execute_ide_tool(
                 raise FileNotFoundError(f"File not found: {args['file_path']}")
             start = max(1, int(args.get("start_line", 1)))
             end = min(int(args.get("end_line", 400)), start + 600)
-            all_lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
-            total_lines = len(all_lines)
-            slice_lines = all_lines[start - 1 : end]
-            content = "\n".join(slice_lines)
-            payload = {
-                "file": args["file_path"],
-                "start_line": start,
-                "end_line": min(end, total_lines),
-                "total_lines": total_lines,
-                "truncated": total_lines > end,
-                "content": content,
-            }
-            if total_lines > end:
-                payload["next_hint"] = (
-                    f"Truncated at line {end} of {total_lines}. "
-                    f"Call read_file_lines(file_path='{args['file_path']}', start_line={end + 1}, end_line={min(total_lines, end + 400)}) to read the rest."
-                )
+            payload = _read_file_slice(fp, args["file_path"], start, end)
             return json.dumps(payload), changed_files
 
         if tool_name == "read_files":
             paths = args.get("file_paths") or []
+            if isinstance(paths, str):
+                paths = [paths]
             if not isinstance(paths, list) or not paths:
                 raise ValueError("file_paths must be a non-empty list of file paths")
             start = max(1, int(args.get("start_line", 1)))
@@ -730,19 +779,7 @@ def execute_ide_tool(
                     if not fp.is_file():
                         results.append({"file": str(rel), "error": f"File not found: {rel}"})
                         continue
-                    all_lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
-                    total_lines = len(all_lines)
-                    item = {
-                        "file": str(rel),
-                        "start_line": start,
-                        "end_line": min(end, total_lines),
-                        "total_lines": total_lines,
-                        "truncated": total_lines > end,
-                        "content": "\n".join(all_lines[start - 1 : end]),
-                    }
-                    if total_lines > end:
-                        item["next_hint"] = f"Truncated at line {end} of {total_lines}."
-                    results.append(item)
+                    results.append(_read_file_slice(fp, str(rel), start, end))
                 except Exception as exc:
                     results.append({"file": str(rel), "error": str(exc)})
             return json.dumps({"files": results}), changed_files

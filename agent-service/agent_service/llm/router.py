@@ -99,6 +99,12 @@ _TRANSIENT_MARKERS = (
     "overloaded",
     "temporarily",
     "try again later",
+    "timeout",
+    "timed out",
+    "connection",
+    "reset by peer",
+    "broken pipe",
+    "eof",
 )
 
 
@@ -124,6 +130,39 @@ def _mark_cooldown(role_cfg: RoleConfig) -> None:
     _PROVIDER_COOLDOWNS[_cooldown_key(role_cfg)] = time.monotonic() + _COOLDOWN_SECONDS
 
 
+def _compute_token_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
+    """Compute USD cost from prompt/completion token counts via LiteLLM pricing tables."""
+    if not model or (prompt_tokens <= 0 and completion_tokens <= 0):
+        return 0.0
+    try:
+        prompt_cost, completion_cost = litellm.cost_per_token(
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+        return float((prompt_cost or 0.0) + (completion_cost or 0.0))
+    except Exception:
+        return 0.0
+
+
+def _retry_delay_or_cooldown(
+    role_cfg: RoleConfig,
+    exc: Exception,
+    attempt: int,
+    max_attempts: int,
+    *,
+    streamed_any: bool,
+    chain_len: int,
+) -> float | None:
+    """Return backoff delay in seconds if retryable, else mark provider cooldown when transient."""
+    transient = _is_transient_error(exc)
+    if not streamed_any and attempt + 1 < max_attempts and transient:
+        return 1.0 * (attempt + 1)
+    if transient and chain_len > 1:
+        _mark_cooldown(role_cfg)
+    return None
+
+
 class LLMRouter:
     def __init__(self):
         litellm.set_verbose = False
@@ -141,6 +180,14 @@ class LLMRouter:
                 f"Available roles: {list(profile.roles.keys())}"
             )
         return [role_cfg] + role_cfg.fallbacks
+
+    def _healthy_chain(self, role: Role, profile: LLMProfile) -> list[RoleConfig]:
+        chain = self._chain_from_profile(role, profile)
+        if len(chain) > 1:
+            healthy = [cfg for cfg in chain if not _in_cooldown(cfg)]
+            if healthy:
+                return healthy
+        return chain
 
     # ── Per-RoleConfig kwargs for LiteLLM ─────────────────────────────────────
 
@@ -185,17 +232,11 @@ class LLMRouter:
                 "Create one via POST /config/llm before running agents."
             )
 
-        chain = self._chain_from_profile(role, profile)
-        if len(chain) > 1:
-            healthy = [cfg for cfg in chain if not _in_cooldown(cfg)]
-            if healthy:
-                chain = healthy
+        chain = self._healthy_chain(role, profile)
         last_error: Exception | None = None
+        max_attempts = 3
 
         for idx, role_cfg in enumerate(chain):
-            if budget:
-                budget.check_not_exceeded()
-
             fell_back = idx > 0
             msgs = list(messages)
 
@@ -209,72 +250,87 @@ class LLMRouter:
 
             kwargs = self._build_kwargs(role_cfg, msgs, response_schema, temperature)
 
-            try:
-                start = time.monotonic()
-                raw_response = await litellm.acompletion(**kwargs)
-                latency_ms = int((time.monotonic() - start) * 1000)
-
-                content: str = raw_response.choices[0].message.content or ""
-                usage = raw_response.usage
-                prompt_tokens = usage.prompt_tokens if usage else 0
-                completion_tokens = usage.completion_tokens if usage else 0
+            for attempt in range(max_attempts):
+                if budget:
+                    budget.check_not_exceeded()
 
                 try:
-                    cost = litellm.completion_cost(completion_response=raw_response)
-                except Exception:
-                    cost = 0.0
+                    start = time.monotonic()
+                    raw_response = await litellm.acompletion(**kwargs)
+                    latency_ms = int((time.monotonic() - start) * 1000)
 
-                parsed = None
-                if response_schema:
+                    content: str = raw_response.choices[0].message.content or ""
+                    usage = raw_response.usage
+                    prompt_tokens = usage.prompt_tokens if usage else 0
+                    completion_tokens = usage.completion_tokens if usage else 0
+
                     try:
-                        parsed = parse_response(content, response_schema)
-                    except ValueError as parse_err:
-                        # One reformat retry on parse failure
-                        log.warning("Parse failed for %s, attempting reformat: %s",
-                                    role_cfg.litellm_model(), parse_err)
-                        fix_kwargs = self._build_kwargs(role_cfg, msgs + reformat_prompt(content, response_schema, str(parse_err)), None, 0.1)
-                        fix_resp = await litellm.acompletion(**fix_kwargs)
-                        fix_content = fix_resp.choices[0].message.content or ""
-                        parsed = parse_response(fix_content, response_schema)
-                        content = fix_content
-                        fix_usage = getattr(fix_resp, "usage", None)
-                        if fix_usage:
-                            prompt_tokens += fix_usage.prompt_tokens or 0
-                            completion_tokens += fix_usage.completion_tokens or 0
+                        cost = litellm.completion_cost(completion_response=raw_response)
+                    except Exception:
+                        cost = _compute_token_cost(role_cfg.litellm_model(), prompt_tokens, completion_tokens)
+
+                    parsed = None
+                    if response_schema:
                         try:
-                            cost += litellm.completion_cost(completion_response=fix_resp)
-                        except Exception:
-                            pass
+                            parsed = parse_response(content, response_schema)
+                        except ValueError as parse_err:
+                            # One reformat retry on parse failure
+                            log.warning("Parse failed for %s, attempting reformat: %s",
+                                        role_cfg.litellm_model(), parse_err)
+                            fix_kwargs = self._build_kwargs(role_cfg, msgs + reformat_prompt(content, response_schema, str(parse_err)), None, 0.1)
+                            fix_resp = await litellm.acompletion(**fix_kwargs)
+                            fix_content = fix_resp.choices[0].message.content or ""
+                            parsed = parse_response(fix_content, response_schema)
+                            content = fix_content
+                            fix_usage = getattr(fix_resp, "usage", None)
+                            if fix_usage:
+                                prompt_tokens += fix_usage.prompt_tokens or 0
+                                completion_tokens += fix_usage.completion_tokens or 0
+                            try:
+                                cost += litellm.completion_cost(completion_response=fix_resp)
+                            except Exception:
+                                pass
 
-                result = LLMResponse(
-                    content=content,
-                    parsed=parsed,
-                    model_used=role_cfg.litellm_model(),
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    cost_usd=cost,
-                    latency_ms=latency_ms,
-                    fell_back=fell_back,
-                )
-
-                if budget:
-                    budget.record_call(
-                        tokens=result.prompt_tokens + result.completion_tokens,
-                        cost_usd=result.cost_usd,
+                    result = LLMResponse(
+                        content=content,
+                        parsed=parsed,
+                        model_used=role_cfg.litellm_model(),
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        cost_usd=cost,
+                        latency_ms=latency_ms,
+                        fell_back=fell_back,
                     )
 
-                if fell_back:
-                    log.info("Role %s fell back to %s", role, role_cfg.litellm_model())
+                    if budget:
+                        budget.record_call(
+                            tokens=result.prompt_tokens + result.completion_tokens,
+                            cost_usd=result.cost_usd,
+                        )
 
-                return result
+                    if fell_back:
+                        log.info("Role %s fell back to %s", role, role_cfg.litellm_model())
 
-            except BudgetExceededError:
-                raise
-            except Exception as exc:
-                log.warning("Model %s failed for role %s: %s",
-                            role_cfg.litellm_model(), role, exc)
-                last_error = exc
-                continue
+                    return result
+
+                except BudgetExceededError:
+                    raise
+                except Exception as exc:
+                    delay = _retry_delay_or_cooldown(
+                        role_cfg, exc, attempt, max_attempts,
+                        streamed_any=False, chain_len=len(chain),
+                    )
+                    if delay is not None:
+                        log.info(
+                            "Transient error on %s (attempt %d/%d), retrying in %.1fs: %s",
+                            role_cfg.litellm_model(), attempt + 1, max_attempts, delay, exc,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    log.warning("Model %s failed for role %s: %s",
+                                role_cfg.litellm_model(), role, exc)
+                    last_error = exc
+                    break
 
         raise RuntimeError(
             f"All providers exhausted for role '{role}' "
@@ -299,11 +355,7 @@ class LLMRouter:
                 "Create one via POST /config/llm before running agents."
             )
 
-        chain = self._chain_from_profile(role, profile)
-        if len(chain) > 1:
-            healthy = [cfg for cfg in chain if not _in_cooldown(cfg)]
-            if healthy:
-                chain = healthy
+        chain = self._healthy_chain(role, profile)
         last_error: Exception | None = None
 
         for idx, role_cfg in enumerate(chain):
@@ -321,10 +373,10 @@ class LLMRouter:
                 kwargs["model"] = f"openai/{role_cfg.model}"
                 kwargs["api_base"] = base
                 kwargs["api_key"] = role_cfg.api_key or "ollama"
+                kwargs["drop_params"] = False
             if tools:
                 kwargs["tools"] = tools
                 kwargs["tool_choice"] = "auto"
-                kwargs["drop_params"] = False
             if on_token is not None:
                 kwargs["stream"] = True
                 kwargs["stream_options"] = {"include_usage": True}
@@ -374,7 +426,9 @@ class LLMRouter:
                         latency_ms = int((time.monotonic() - start) * 1000)
                         content = "".join(content_parts)
                         tool_calls = [tc_accum[k] for k in sorted(tc_accum)]
-                        cost = 0.0
+                        cost = _compute_token_cost(
+                            role_cfg.litellm_model(), prompt_tokens, completion_tokens
+                        )
                     else:
                         raw_response = await litellm.acompletion(**kwargs)
                         latency_ms = int((time.monotonic() - start) * 1000)
@@ -426,8 +480,11 @@ class LLMRouter:
                 except BudgetExceededError:
                     raise
                 except Exception as exc:
-                    if not streamed_any and attempt + 1 < max_attempts and _is_transient_error(exc):
-                        delay = 1.0 * (attempt + 1)
+                    delay = _retry_delay_or_cooldown(
+                        role_cfg, exc, attempt, max_attempts,
+                        streamed_any=streamed_any, chain_len=len(chain),
+                    )
+                    if delay is not None:
                         log.info(
                             "Transient error on %s (attempt %d/%d), retrying in %.1fs: %s",
                             role_cfg.litellm_model(), attempt + 1, max_attempts, delay, exc,
@@ -436,8 +493,6 @@ class LLMRouter:
                         continue
                     log.warning("Model %s failed for role %s (tools): %s",
                                 role_cfg.litellm_model(), role, exc)
-                    if _is_transient_error(exc) and len(chain) > 1:
-                        _mark_cooldown(role_cfg)
                     last_error = exc
                     break
 

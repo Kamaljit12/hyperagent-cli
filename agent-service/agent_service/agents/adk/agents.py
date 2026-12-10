@@ -12,10 +12,16 @@ persistent session, preserving tool confirmation pause/resume across all agents.
 
 from __future__ import annotations
 
+import platform
+import time
+from pathlib import Path
+
 from google.adk.agents import LlmAgent
+from google.adk.agents.context_cache_config import ContextCacheConfig
 from google.adk.apps import App, ResumabilityConfig
 
-from ..ide.graph import _build_system_prompt
+from ...config import settings
+from ..ide.graph import _load_project_instructions
 from ..ide.tools_registry import IDEMode
 from .callbacks import after_tool_callback, before_tool_callback
 from .llm_adapter import ADKRouterLlm
@@ -25,6 +31,8 @@ from .tools import (
     CODER_TOOLS,
     EDIT_MODE_TOOLS,
     EXPLORER_TOOLS,
+    ORCHESTRATOR_AGENT_TOOLS,
+    ORCHESTRATOR_EDIT_TOOLS,
     VERIFIER_TOOLS,
     update_steps,
 )
@@ -85,24 +93,107 @@ _ORCHESTRATOR_CORE = (
 )
 
 
-def _workspace_context_block(workspace_path: str) -> str:
-    # Reuse _build_system_prompt's environment, snapshot, and HYPERAGENT.md/CLAUDE.md loader
-    full = _build_system_prompt(workspace_path)
-    marker = "\n\nEnvironment:"
-    idx = full.find(marker)
-    return full[idx:] if idx != -1 else ""
+_WORKSPACE_SCAN_TTL_SECONDS = 30.0
+_WORKSPACE_META_CACHE: dict[str, tuple[float, str, str, bool]] = {}
+_APP_CACHE: dict[tuple[str, str, str, str], App] = {}
+
+
+def invalidate_workspace_cache(workspace_path: str = "") -> None:
+    """Clear cached workspace scan metadata and compiled ADK Apps."""
+    if not workspace_path:
+        _WORKSPACE_META_CACHE.clear()
+        _APP_CACHE.clear()
+        return
+    resolved = str(Path(workspace_path).resolve()) if workspace_path else workspace_path
+    for ws in (workspace_path, resolved):
+        _WORKSPACE_META_CACHE.pop(ws, None)
+    for k in [k for k in _APP_CACHE if k[2] in (workspace_path, resolved)]:
+        _APP_CACHE.pop(k, None)
+
+
+def _workspace_meta(workspace_path: str) -> tuple[str, str, bool]:
+    """Compute (full_ws_ctx, compact_env_ctx, small_ws) in one directory scan."""
+    now = time.monotonic()
+    cached = _WORKSPACE_META_CACHE.get(workspace_path)
+    if cached and (now - cached[0]) < _WORKSPACE_SCAN_TTL_SECONDS:
+        return cached[1], cached[2], cached[3]
+
+    from ...tools import list_files
+
+    try:
+        entries = list_files(workspace_path, max_depth=3, max_results=60)
+    except Exception:
+        entries = []
+
+    file_count = sum(1 for e in entries if e.get("type") == "file")
+    small_ws = 1 <= file_count <= 6
+
+    snapshot_entries = [e for e in entries if e["path"].count("/") <= 1][:60]
+    if not snapshot_entries:
+        snapshot = "\nWorkspace Files: (empty)"
+    else:
+        lines = [f"  - {e['path']}{'/' if e['type'] == 'dir' else ''}" for e in snapshot_entries]
+        snapshot = "\nWorkspace Files:\n" + "\n".join(lines)
+
+    if settings.sandbox_mode == "docker":
+        env_line = (
+            f"\n\nEnvironment: OS=Linux (Docker sandbox container) | "
+            f"Workspace=/workspace (host: {workspace_path})"
+        )
+    else:
+        env_line = (
+            f"\n\nEnvironment: OS={platform.system()} | "
+            f"Home={Path.home()} | Workspace={workspace_path}"
+        )
+
+    proj_notes = _load_project_instructions(workspace_path)
+    compact_ctx = env_line + proj_notes
+    ws_ctx = env_line + snapshot + proj_notes
+    _WORKSPACE_META_CACHE[workspace_path] = (now, ws_ctx, compact_ctx, small_ws)
+    return ws_ctx, compact_ctx, small_ws
 
 
 def _is_small_workspace(workspace_path: str) -> bool:
     """Return True for existing small repos (1-6 files) that benefit from direct execution."""
-    try:
-        from ...tools import list_files
+    _, _, small_ws = _workspace_meta(workspace_path)
+    return small_ws
 
-        entries = list_files(workspace_path, max_depth=3, max_results=20)
-        file_count = sum(1 for e in entries if e.get("type") == "file")
-        return 1 <= file_count <= 6
-    except Exception:
-        return False
+
+def _make_sub_agent(
+    *,
+    name: str,
+    description: str,
+    role: str,
+    agent_label: str,
+    instruction: str,
+    tools: list,
+    profile_name: str,
+    session_id: str,
+    single_turn: bool = True,
+    output_key: str | None = None,
+) -> LlmAgent:
+    kwargs: dict = {
+        "name": name,
+        "description": description,
+        "model": ADKRouterLlm(
+            model=f"hyperagent/{role.lower()}",
+            role=role,
+            agent_label=agent_label,
+            profile_name=profile_name,
+            session_id=session_id,
+        ),
+        "instruction": instruction,
+        "tools": tools,
+        "before_tool_callback": before_tool_callback,
+        "after_tool_callback": after_tool_callback,
+    }
+    if single_turn:
+        kwargs["mode"] = "single_turn"
+        kwargs["disallow_transfer_to_parent"] = True
+        kwargs["disallow_transfer_to_peers"] = True
+    if output_key:
+        kwargs["output_key"] = output_key
+    return LlmAgent(**kwargs)
 
 
 def build_root_agent(
@@ -112,115 +203,89 @@ def build_root_agent(
     workspace_path: str,
     session_id: str,
 ) -> LlmAgent:
-    """Build the mode-appropriate ADK root agent (and specialist sub-agents)."""
-    ws_ctx = _workspace_context_block(workspace_path)
-    small_ws = _is_small_workspace(workspace_path)
-
-    explorer = LlmAgent(
-        name="explorer",
-        description="Read-only codebase and web researcher. Use for inspecting large unfamiliar repos or web docs.",
-        mode="single_turn" if mode != "ask" else None,
-        disallow_transfer_to_parent=(mode != "ask"),
-        disallow_transfer_to_peers=(mode != "ask"),
-        model=ADKRouterLlm(
-            model="hyperagent/architect",
-            role="ARCHITECT",
-            agent_label="Explorer",
-            profile_name=profile_name,
-            session_id=session_id,
-        ),
-        instruction=_EXPLORER_INSTRUCTION + ws_ctx,
-        tools=EXPLORER_TOOLS,
-        before_tool_callback=before_tool_callback,
-        after_tool_callback=after_tool_callback,
-    )
+    """Build the mode-appropriate ADK root agent (lazily skipping unneeded sub-agents)."""
+    ws_ctx, compact_ctx, small_ws = _workspace_meta(workspace_path)
 
     if mode == "ask":
-        return explorer
+        return _make_sub_agent(
+            name="explorer",
+            description="Read-only codebase and web researcher. Use for inspecting large unfamiliar repos or web docs.",
+            role="ARCHITECT",
+            agent_label="Explorer",
+            instruction=_EXPLORER_INSTRUCTION + ws_ctx,
+            tools=EXPLORER_TOOLS,
+            profile_name=profile_name,
+            session_id=session_id,
+            single_turn=False,
+        )
 
     if mode == "plan":
-        return LlmAgent(
+        return _make_sub_agent(
             name="architect",
             description="Read-only Planner that inspects context and produces a structured implementation plan.",
-            model=ADKRouterLlm(
-                model="hyperagent/architect",
-                role="ARCHITECT",
-                agent_label="Architect",
-                profile_name=profile_name,
-                session_id=session_id,
-            ),
-            instruction=_ARCHITECT_INSTRUCTION + ws_ctx,
-            tools=EXPLORER_TOOLS + [update_steps],
-            output_key="plan",
-            before_tool_callback=before_tool_callback,
-            after_tool_callback=after_tool_callback,
-        )
-
-    architect = LlmAgent(
-        name="architect",
-        description="Planner and checklist manager. Use only for large multi-module planning and update_steps.",
-        mode="single_turn",
-        disallow_transfer_to_parent=True,
-        disallow_transfer_to_peers=True,
-        model=ADKRouterLlm(
-            model="hyperagent/architect",
             role="ARCHITECT",
             agent_label="Architect",
+            instruction=_ARCHITECT_INSTRUCTION + ws_ctx,
+            tools=EXPLORER_TOOLS + [update_steps],
             profile_name=profile_name,
             session_id=session_id,
-        ),
-        instruction=_ARCHITECT_INSTRUCTION + ws_ctx,
-        tools=ARCHITECT_TOOLS,
-        output_key="plan",
-        before_tool_callback=before_tool_callback,
-        after_tool_callback=after_tool_callback,
-    )
+            single_turn=False,
+            output_key="plan",
+        )
 
-    coder = LlmAgent(
-        name="coder",
-        description="Code editor specialist. Use only for large delegated multi-file implementations.",
-        mode="single_turn",
-        disallow_transfer_to_parent=True,
-        disallow_transfer_to_peers=True,
-        model=ADKRouterLlm(
-            model="hyperagent/coder",
-            role="CODER",
-            agent_label="Coder",
-            profile_name=profile_name,
-            session_id=session_id,
-        ),
-        instruction=_CODER_INSTRUCTION + ws_ctx,
-        tools=CODER_TOOLS,
-        before_tool_callback=before_tool_callback,
-        after_tool_callback=after_tool_callback,
-    )
-
-    sub_agents: list[LlmAgent] = [] if small_ws else [explorer, architect, coder]
-    root_tools = list(EDIT_MODE_TOOLS)
-
-    if mode == "agent":
-        verifier = LlmAgent(
-            name="verifier",
-            description="Test and verification specialist. Use to run tests/linters via run_command and check git_diff.",
-            mode="single_turn",
-            disallow_transfer_to_parent=True,
-            disallow_transfer_to_peers=True,
-            model=ADKRouterLlm(
-                model="hyperagent/self_correct",
-                role="SELF_CORRECT",
-                agent_label="Verifier",
+    sub_agents: list[LlmAgent] = []
+    if not small_ws:
+        sub_agents.extend([
+            _make_sub_agent(
+                name="explorer",
+                description="Read-only codebase and web researcher. Use for inspecting large unfamiliar repos or web docs.",
+                role="ARCHITECT",
+                agent_label="Explorer",
+                instruction=_EXPLORER_INSTRUCTION + compact_ctx,
+                tools=EXPLORER_TOOLS,
                 profile_name=profile_name,
                 session_id=session_id,
             ),
-            instruction=_VERIFIER_INSTRUCTION + ws_ctx,
-            tools=VERIFIER_TOOLS,
-            before_tool_callback=before_tool_callback,
-            after_tool_callback=after_tool_callback,
-        )
-        if not small_ws:
-            sub_agents.append(verifier)
-        root_tools = list(AGENT_MODE_TOOLS)
+            _make_sub_agent(
+                name="architect",
+                description="Planner and checklist manager. Use only for large multi-module planning and update_steps.",
+                role="ARCHITECT",
+                agent_label="Architect",
+                instruction=_ARCHITECT_INSTRUCTION + compact_ctx,
+                tools=ARCHITECT_TOOLS,
+                profile_name=profile_name,
+                session_id=session_id,
+                output_key="plan",
+            ),
+            _make_sub_agent(
+                name="coder",
+                description="Code editor specialist. Use only for large delegated multi-file implementations.",
+                role="CODER",
+                agent_label="Coder",
+                instruction=_CODER_INSTRUCTION + compact_ctx,
+                tools=CODER_TOOLS,
+                profile_name=profile_name,
+                session_id=session_id,
+            ),
+        ])
+        if mode == "agent":
+            sub_agents.append(
+                _make_sub_agent(
+                    name="verifier",
+                    description="Test and verification specialist. Use to run tests/linters via run_command and check git_diff.",
+                    role="SELF_CORRECT",
+                    agent_label="Verifier",
+                    instruction=_VERIFIER_INSTRUCTION + compact_ctx,
+                    tools=VERIFIER_TOOLS,
+                    profile_name=profile_name,
+                    session_id=session_id,
+                )
+            )
 
+    if small_ws:
+        root_tools = list(AGENT_MODE_TOOLS if mode == "agent" else EDIT_MODE_TOOLS)
+    else:
+        root_tools = list(ORCHESTRATOR_AGENT_TOOLS if mode == "agent" else ORCHESTRATOR_EDIT_TOOLS)
     return LlmAgent(
         name="hyper_orchestrator",
         description="Interactive AI coding orchestrator.",
@@ -246,15 +311,28 @@ def build_adk_app(
     workspace_path: str,
     session_id: str,
 ) -> App:
-    """Wrap the root agent in a resumable ADK App for tool confirmation pause/resume."""
+    """Return a cached resumable ADK App for the given mode/profile/workspace/session."""
+    key = (mode, profile_name, workspace_path, session_id)
+    cached = _APP_CACHE.get(key)
+    if cached is not None:
+        return cached
     root = build_root_agent(
         mode=mode,
         profile_name=profile_name,
         workspace_path=workspace_path,
         session_id=session_id,
     )
-    return App(
+    app = App(
         name="hyperagent",
         root_agent=root,
         resumability_config=ResumabilityConfig(is_resumable=True),
+        context_cache_config=ContextCacheConfig(
+            cache_intervals=10,
+            ttl_seconds=1800,
+            min_tokens=1024,
+        ),
     )
+    if len(_APP_CACHE) >= 32:
+        _APP_CACHE.pop(next(iter(_APP_CACHE)))
+    _APP_CACHE[key] = app
+    return app
