@@ -9,6 +9,7 @@ Usage:
 
 import argparse
 import base64
+from contextlib import contextmanager
 import difflib
 import getpass
 import html
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -42,6 +44,7 @@ def _quiet_interrupt_hook(exc_type, exc_value, exc_tb) -> None:
 sys.excepthook = _quiet_interrupt_hook
 
 _HEAVY_LOADED = False
+_HEAVY_LOCK = threading.Lock()
 _LAZY_EXPORTS = {
     "git",
     "httpx",
@@ -70,51 +73,54 @@ def _ensure_heavy_imports() -> None:
     global _HEAVY_LOADED
     if _HEAVY_LOADED:
         return
-    import git as _git
-    import httpx as _httpx
-    from .agents.ide import (
-        compact_ide_session as _compact_ide_session,
-        delete_ide_session as _delete_ide_session,
-        get_ide_session_info as _get_ide_session_info,
-        list_ide_sessions as _list_ide_sessions,
-        rename_ide_session as _rename_ide_session,
-        request_ide_cancel as _request_ide_cancel,
-        resume_ide_approval as _resume_ide_approval,
-        run_ide_turn as _run_ide_turn,
-    )
-    from .agents.ide.tools_registry import EXEC_TOOLS as _EXEC_TOOLS, WRITE_TOOLS as _WRITE_TOOLS
-    from .tools import (
-        cleanup_snapshots as _cleanup_snapshots,
-        get_diff as _get_diff,
-        list_files as _list_files,
-        rollback as _rollback,
-        safe_repo_path as _safe_repo_path,
-    )
-    from .tools.ide_tools import apply_search_replace_edits as _apply_search_replace_edits
-    from .tools.verifier import auto_detect_verifier_commands as _auto_detect_verifier_commands
+    with _HEAVY_LOCK:
+        if _HEAVY_LOADED:
+            return
+        import git as _git
+        import httpx as _httpx
+        from .agents.ide import (
+            compact_ide_session as _compact_ide_session,
+            delete_ide_session as _delete_ide_session,
+            get_ide_session_info as _get_ide_session_info,
+            list_ide_sessions as _list_ide_sessions,
+            rename_ide_session as _rename_ide_session,
+            request_ide_cancel as _request_ide_cancel,
+            resume_ide_approval as _resume_ide_approval,
+            run_ide_turn as _run_ide_turn,
+        )
+        from .agents.ide.tools_registry import EXEC_TOOLS as _EXEC_TOOLS, WRITE_TOOLS as _WRITE_TOOLS
+        from .tools import (
+            cleanup_snapshots as _cleanup_snapshots,
+            get_diff as _get_diff,
+            list_files as _list_files,
+            rollback as _rollback,
+            safe_repo_path as _safe_repo_path,
+        )
+        from .tools.ide_tools import apply_search_replace_edits as _apply_search_replace_edits
+        from .tools.verifier import auto_detect_verifier_commands as _auto_detect_verifier_commands
 
-    globals().update({
-        "git": _git,
-        "httpx": _httpx,
-        "compact_ide_session": _compact_ide_session,
-        "delete_ide_session": _delete_ide_session,
-        "get_ide_session_info": _get_ide_session_info,
-        "list_ide_sessions": _list_ide_sessions,
-        "rename_ide_session": _rename_ide_session,
-        "request_ide_cancel": _request_ide_cancel,
-        "resume_ide_approval": _resume_ide_approval,
-        "run_ide_turn": _run_ide_turn,
-        "EXEC_TOOLS": _EXEC_TOOLS,
-        "WRITE_TOOLS": _WRITE_TOOLS,
-        "cleanup_snapshots": _cleanup_snapshots,
-        "get_diff": _get_diff,
-        "list_files": _list_files,
-        "rollback": _rollback,
-        "safe_repo_path": _safe_repo_path,
-        "apply_search_replace_edits": _apply_search_replace_edits,
-        "auto_detect_verifier_commands": _auto_detect_verifier_commands,
-    })
-    _HEAVY_LOADED = True
+        globals().update({
+            "git": _git,
+            "httpx": _httpx,
+            "compact_ide_session": _compact_ide_session,
+            "delete_ide_session": _delete_ide_session,
+            "get_ide_session_info": _get_ide_session_info,
+            "list_ide_sessions": _list_ide_sessions,
+            "rename_ide_session": _rename_ide_session,
+            "request_ide_cancel": _request_ide_cancel,
+            "resume_ide_approval": _resume_ide_approval,
+            "run_ide_turn": _run_ide_turn,
+            "EXEC_TOOLS": _EXEC_TOOLS,
+            "WRITE_TOOLS": _WRITE_TOOLS,
+            "cleanup_snapshots": _cleanup_snapshots,
+            "get_diff": _get_diff,
+            "list_files": _list_files,
+            "rollback": _rollback,
+            "safe_repo_path": _safe_repo_path,
+            "apply_search_replace_edits": _apply_search_replace_edits,
+            "auto_detect_verifier_commands": _auto_detect_verifier_commands,
+        })
+        _HEAVY_LOADED = True
 
 
 def __getattr__(name: str):
@@ -124,6 +130,7 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+from . import __version__
 from .config import settings
 from .llm.profile_store import (
     BudgetConfig,
@@ -185,6 +192,7 @@ _SLASH_COMMANDS = [
     "/copy",
     "/paste",
     "/doctor",
+    "/version",
     "/clear",
     "/help",
     "/exit",
@@ -349,16 +357,17 @@ def _print_banner(
 
         ws_name = Path(workspace_path).name or workspace_path
         grid = Table.grid(padding=(0, 2))
-        grid.add_column(style="dim", no_wrap=True)
+        grid.add_column(style="dim white", no_wrap=True)
         grid.add_column()
-        grid.add_row("Workspace", f"[bold white]{workspace_path}[/bold white] [dim]({branch})[/dim]")
-        grid.add_row("Coder", f"[cyan]{coder_m}[/cyan]")
+        grid.add_row("Version", f"[bold green]v{__version__}[/bold green]")
+        grid.add_row("Workspace", f"[bold white]{workspace_path}[/bold white] [white]({branch})[/white]")
+        grid.add_row("Coder", f"[bold cyan]{coder_m}[/bold cyan]")
         if arch_m != coder_m or ver_m != coder_m:
-            grid.add_row("Planner", f"[cyan]{arch_m}[/cyan]  [dim]·  Verifier:[/dim] [cyan]{ver_m}[/cyan]")
+            grid.add_row("Planner", f"[bold cyan]{arch_m}[/bold cyan]  [white]·  Verifier:[/white] [bold cyan]{ver_m}[/bold cyan]")
         else:
-            grid.add_row("Planner / Verifier", f"[dim]same ({coder_m})[/dim]")
-        grid.add_row("Vision", f"[blue]{vis_m}[/blue]")
-        grid.add_row("Mode", f"[yellow]{mode}[/yellow] [dim]·[/dim] [dim]policy:[/dim] [yellow]{policy}[/yellow] [dim]·[/dim] [dim]engine:[/dim] [cyan]{engine}[/cyan]")
+            grid.add_row("Planner / Verifier", f"[white]same ({coder_m})[/white]")
+        grid.add_row("Vision", f"[bright_blue]{vis_m}[/bright_blue]")
+        grid.add_row("Mode", f"[bold yellow]{mode}[/bold yellow] · policy: [bold yellow]{policy}[/bold yellow] · engine: [bold cyan]{engine}[/bold cyan]")
 
         def _make_panel(revealed_rows: int, show_details: bool) -> Panel:
             logo_txt = Text()
@@ -368,13 +377,13 @@ def _print_banner(
                 logo_txt.append(ln if idx < revealed_rows else " " * len(ln), style=st)
             parts: list[object] = [logo_txt]
             if show_details:
-                parts.append(Text.from_markup("\n[green]● ready[/green]\n"))
+                parts.append(Text.from_markup(f"\n[bold green]● ready[/bold green]  [bold white on #1f6feb] v{__version__} [/bold white on #1f6feb]\n"))
                 parts.append(grid)
-                parts.append(Text.from_markup("\n[dim]Tips: @file: / @dir: attach · Alt+V or /paste screenshot · /vision · /model · /help[/dim]"))
+                parts.append(Text.from_markup("\n[dim white]Tips: Shift+Enter / Alt+Enter / Ctrl+J newline · @file: attach · Alt+V or /paste screenshot · /help[/dim white]"))
             return Panel(
                 Group(*parts),
-                title=f"[bold cyan]Hyper Agent[/bold cyan] [dim]· {ws_name}[/dim]",
-                border_style="bright_black",
+                title=f"[bold cyan]Hyper Agent[/bold cyan] [bold green]v{__version__}[/bold green] [white]· {ws_name}[/white]",
+                border_style="cyan",
                 box=box.ROUNDED,
                 padding=(1, 2),
                 expand=False,
@@ -391,7 +400,7 @@ def _print_banner(
         console.print()
     else:
         print(
-            f"\nHYPER AGENT ({workspace_path} | {branch})\n"
+            f"\nHYPER AGENT v{__version__} ({workspace_path} | {branch})\n"
             f"Coder: {coder_m} | Planner: {arch_m} | Verifier: {ver_m} | Vision: {vis_m}\n"
             f"Mode: {mode} | Policy: {policy} | Engine: {engine}\n"
             f"@file: / @dir: attach | /paste screenshot | /model switch | /help commands\n"
@@ -420,7 +429,9 @@ def _print_help() -> None:
             ("/undo [last]", "Discard all uncommitted changes, or revert last turn"),
             ("/copy", "Copy the last assistant reply to clipboard"),
             ("/paste", "Attach copied screenshot/image from clipboard (or press Alt+V)"),
+            ("Shift+Enter", "Insert a new line inside the prompt (also Alt+Enter or Ctrl+J)"),
             ("/doctor", "Check Git, ripgrep, Docker, and LLM profile health"),
+            ("/version", "Show current Hyper Agent version"),
             ("/clear", "Start a fresh conversation session"),
             ("/help", "Show this help"),
             ("/exit", "Quit"),
@@ -1104,6 +1115,12 @@ class _StreamDisplay:
                     console.print(f"    [dim]⎿[/dim]  [green]Updated {files}[/green]")
                 else:
                     print(f"    ↳ Updated {files}")
+            elif ev.get("error"):
+                err = str(ev["error"]).splitlines()[0][:180]
+                if console:
+                    console.print(f"    [dim]⎿[/dim]  [red]{err}[/red]")
+                else:
+                    print(f"    ↳ Error: {err}")
 
     def finish(self) -> None:
         self._stop_status()
@@ -1537,11 +1554,319 @@ def _init_project_doc(workspace_path: str) -> None:
     _print(f"Created {target}", style="green")
 
 
-_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+_IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/jpg", "image/webp", "image/bmp", "image/gif")
 
 
-def _grab_clipboard_image() -> Optional[dict]:
-    """Read an image or copied image file from the system clipboard, returning {mime_type, data_b64, size_kb}."""
+def _image_dict_from_bytes(raw: bytes, mime_type: str = "image/png") -> Optional[dict]:
+    if not raw or len(raw) > 10 * 1024 * 1024:
+        return None
+    clean_mime = "image/jpeg" if mime_type == "image/jpg" else mime_type
+    return {
+        "mime_type": clean_mime,
+        "data_b64": base64.b64encode(raw).decode("ascii"),
+        "size_kb": max(1, len(raw) // 1024),
+    }
+
+
+def _parse_file_refs(raw_ref: str) -> list[Path]:
+    """Extract existing local Path objects from clipboard text, paths, or file:// URIs."""
+    from urllib.parse import unquote, urlparse
+
+    found: list[Path] = []
+    for raw_line in (raw_ref or "").splitlines():
+        line = raw_line.strip().strip("'\"")
+        if not line or line.startswith("#") or line in ("copy", "cut"):
+            continue
+        if line.startswith("file://"):
+            line = unquote(urlparse(line).path or "")
+        # Avoid interpreting arbitrary multi-word prose sentences as file paths
+        if not line or ("\n" in line) or (len(line) > 512):
+            continue
+        if not (line.startswith(("/", "~", "./", "../")) or (len(line) > 2 and line[1] == ":") or "\\" in line or "/" in line):
+            continue
+        try:
+            fp = Path(line).expanduser()
+            if fp.exists():
+                found.append(fp)
+        except OSError:
+            continue
+    return found
+
+
+def _image_dict_from_file_ref(raw_ref: str) -> Optional[dict]:
+    """Decode a clipboard file path or file:// URI into an image attachment dict if valid."""
+    for fp in _parse_file_refs(raw_ref):
+        if fp.is_file() and fp.suffix.lower() in _IMAGE_EXTS:
+            try:
+                raw = fp.read_bytes()
+                mime = mimetypes.guess_type(fp.name)[0] or "image/png"
+                img = _image_dict_from_bytes(raw, mime)
+                if img:
+                    return img
+            except OSError:
+                continue
+    return None
+
+
+def _format_attached_file_tokens(paths: list[Path], workspace_path: str) -> str:
+    """Format non-image file/dir paths into @relpath tokens (or clean paths if outside repo)."""
+    ws_root = Path(workspace_path).resolve() if workspace_path else None
+    tokens: list[str] = []
+    for p in paths[:8]:
+        try:
+            res = p.resolve()
+            if ws_root and res.is_relative_to(ws_root):
+                rel = res.relative_to(ws_root).as_posix()
+                tokens.append(f"@dir:{rel}" if p.is_dir() else f"@{rel}")
+            else:
+                tokens.append(str(res))
+        except OSError:
+            tokens.append(str(p))
+    return " ".join(tokens)
+
+
+def _grab_linux_cli_clipboard_payload() -> tuple[Optional[dict], list[Path], str, bool]:
+    """Try wl-paste / xclip / pngpaste / KDE qdbus6. Returns (img, files, text, tool_found)."""
+    tool_found = False
+
+    if shutil.which("wl-paste"):
+        tool_found = True
+        try:
+            types_proc = subprocess.run(
+                ["wl-paste", "--list-types"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            offered = [t.strip() for t in (types_proc.stdout or "").splitlines() if t.strip()]
+            for mime in _IMAGE_MIME_TYPES:
+                if mime in offered:
+                    img_proc = subprocess.run(
+                        ["wl-paste", "--type", mime],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=4,
+                    )
+                    img = _image_dict_from_bytes(img_proc.stdout, mime) if img_proc.returncode == 0 else None
+                    if img:
+                        return img, [], "", True
+            for mime in offered:
+                if mime.startswith("image/"):
+                    img_proc = subprocess.run(
+                        ["wl-paste", "--type", mime],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=4,
+                    )
+                    img = _image_dict_from_bytes(img_proc.stdout, mime) if img_proc.returncode == 0 else None
+                    if img:
+                        return img, [], "", True
+            for text_type in ("text/uri-list", "x-special/gnome-copied-files", "text/plain;charset=utf-8", "text/plain"):
+                if text_type in offered or not offered:
+                    txt_proc = subprocess.run(
+                        ["wl-paste", "--no-newline", "--type", text_type] if offered else ["wl-paste", "--no-newline"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=2,
+                    )
+                    if txt_proc.returncode == 0 and txt_proc.stdout:
+                        img = _image_dict_from_file_ref(txt_proc.stdout)
+                        if img:
+                            return img, [], "", True
+                        files = _parse_file_refs(txt_proc.stdout)
+                        if files:
+                            return None, files, "", True
+                        return None, [], txt_proc.stdout, True
+                    if not offered:
+                        break
+        except Exception:
+            pass
+
+    if shutil.which("xclip"):
+        tool_found = True
+        try:
+            tgt_proc = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            offered = [t.strip() for t in (tgt_proc.stdout or "").splitlines() if t.strip()]
+            for mime in _IMAGE_MIME_TYPES:
+                if mime in offered or not offered:
+                    img_proc = subprocess.run(
+                        ["xclip", "-selection", "clipboard", "-t", mime, "-o"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=4,
+                    )
+                    img = _image_dict_from_bytes(img_proc.stdout, mime) if img_proc.returncode == 0 else None
+                    if img:
+                        return img, [], "", True
+            for uri_tgt in ("text/uri-list", "x-special/gnome-copied-files", "UTF8_STRING"):
+                if uri_tgt in offered or not offered:
+                    txt_proc = subprocess.run(
+                        ["xclip", "-selection", "clipboard", "-t", uri_tgt, "-o"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=2,
+                    )
+                    if txt_proc.returncode == 0 and txt_proc.stdout:
+                        img = _image_dict_from_file_ref(txt_proc.stdout)
+                        if img:
+                            return img, [], "", True
+                        files = _parse_file_refs(txt_proc.stdout)
+                        if files:
+                            return None, files, "", True
+                        return None, [], txt_proc.stdout, True
+                    if not offered:
+                        break
+        except Exception:
+            pass
+
+    if shutil.which("pngpaste"):
+        tool_found = True
+        try:
+            proc = subprocess.run(["pngpaste", "-"], stdin=subprocess.DEVNULL, capture_output=True, timeout=4)
+            img = _image_dict_from_bytes(proc.stdout, "image/png") if proc.returncode == 0 else None
+            if img:
+                return img, [], "", True
+        except Exception:
+            pass
+
+    if shutil.which("qdbus6"):
+        try:
+            proc = subprocess.run(
+                ["qdbus6", "org.kde.klipper", "/klipper", "org.kde.klipper.klipper.getClipboardContents"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                txt = proc.stdout.rstrip("\n")
+                img = _image_dict_from_file_ref(txt)
+                if img:
+                    return img, [], "", True
+                files = _parse_file_refs(txt)
+                if files:
+                    return None, files, "", True
+                return None, [], txt, True
+        except Exception:
+            pass
+
+    return None, [], "", tool_found
+
+
+_LINUX_TOOLKIT_CLIPBOARD_SCRIPT = """
+import base64, sys
+try:
+    import gi
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import Gtk, Gdk
+    if Gtk.init_check([])[0]:
+        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        pix = cb.wait_for_image()
+        if pix is not None:
+            ok, buf = pix.save_to_bufferv('png', [], [])
+            if ok and buf:
+                sys.stdout.write('PNG:' + base64.b64encode(buf).decode('ascii'))
+                sys.exit(0)
+        uris = cb.wait_for_uris() or []
+        if uris:
+            sys.stdout.write('TXT:' + '\\n'.join(uris))
+            sys.exit(0)
+        txt = cb.wait_for_text()
+        if txt:
+            sys.stdout.write('TXT:' + txt)
+            sys.exit(0)
+        sys.exit(0)
+except Exception:
+    pass
+try:
+    from PyQt6.QtGui import QGuiApplication
+    from PyQt6.QtCore import QBuffer, QIODevice
+    app = QGuiApplication.instance() or QGuiApplication([])
+    md = app.clipboard().mimeData()
+    if md is not None:
+        if md.hasImage():
+            qimg = app.clipboard().image()
+            if not qimg.isNull():
+                qb = QBuffer()
+                qb.open(QIODevice.OpenModeFlag.WriteOnly)
+                qimg.save(qb, 'PNG')
+                sys.stdout.write('PNG:' + base64.b64encode(bytes(qb.data())).decode('ascii'))
+                sys.exit(0)
+        if md.hasUrls():
+            sys.stdout.write('TXT:' + '\\n'.join(u.toLocalFile() or u.toString() for u in md.urls()))
+            sys.exit(0)
+        if md.hasText():
+            sys.stdout.write('TXT:' + md.text())
+            sys.exit(0)
+except Exception:
+    pass
+"""
+
+
+def _grab_linux_toolkit_clipboard_payload() -> tuple[Optional[dict], list[Path], str, bool]:
+    """Fallback using system python3 GTK3/PyQt6 clipboard (preferring XWayland when DISPLAY is set)."""
+    candidates: list[str] = []
+    for exe in ("/usr/bin/python3", shutil.which("python3") or "", sys.executable):
+        if exe and exe not in candidates and Path(exe).is_file():
+            candidates.append(exe)
+
+    env_variants: list[dict[str, str]] = []
+    base_env = dict(os.environ)
+    if base_env.get("DISPLAY"):
+        # On Wayland + XWayland, X11 clients can read CLIPBOARD without a focused window
+        x_env = dict(base_env)
+        x_env["GDK_BACKEND"] = "x11"
+        x_env["QT_QPA_PLATFORM"] = "xcb"
+        env_variants.append(x_env)
+    env_variants.append(base_env)
+
+    any_ok = False
+    for env in env_variants:
+        for py_exe in candidates:
+            try:
+                proc = subprocess.run(
+                    [py_exe, "-c", _LINUX_TOOLKIT_CLIPBOARD_SCRIPT],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    env=env,
+                )
+                out = (proc.stdout or "").strip()
+                if out.startswith("PNG:"):
+                    raw = base64.b64decode(out[4:])
+                    img = _image_dict_from_bytes(raw, "image/png")
+                    if img:
+                        return img, [], "", True
+                elif out.startswith("TXT:"):
+                    payload_txt = out[4:]
+                    img = _image_dict_from_file_ref(payload_txt)
+                    if img:
+                        return img, [], "", True
+                    files = _parse_file_refs(payload_txt)
+                    if files:
+                        return None, files, "", True
+                    return None, [], payload_txt, True
+                if proc.returncode == 0:
+                    any_ok = True
+            except Exception:
+                continue
+    return None, [], "", any_ok
+
+
+def _grab_clipboard_payload() -> tuple[Optional[dict], list[Path], str, str]:
+    """Read image, copied files, or plain text from clipboard. Returns (img, files, text, reason)."""
+    cli_tool_found = False
     if os.name == "nt":
         tmp_path = ""
         try:
@@ -1555,7 +1880,9 @@ def _grab_clipboard_image() -> Optional[dict]:
                 "  Write-Output 'IMAGE'; "
                 "} elseif ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) { "
                 "  $files = [System.Windows.Forms.Clipboard]::GetFileDropList(); "
-                "  if ($files.Count -gt 0) { Write-Output ('FILE:' + $files[0]) } "
+                "  if ($files.Count -gt 0) { Write-Output ('FILE:' + ($files -join \"`n\")) } "
+                "} elseif ([System.Windows.Forms.Clipboard]::ContainsText()) { "
+                "  Write-Output ('TEXT:' + [System.Windows.Forms.Clipboard]::GetText()) "
                 "}"
             )
             proc = subprocess.run(
@@ -1566,23 +1893,26 @@ def _grab_clipboard_image() -> Optional[dict]:
             )
             out = (proc.stdout or "").strip()
             if out == "IMAGE" and Path(tmp_path).exists() and Path(tmp_path).stat().st_size > 0:
-                raw = Path(tmp_path).read_bytes()
-                return {
-                    "mime_type": "image/png",
-                    "data_b64": base64.b64encode(raw).decode("ascii"),
-                    "size_kb": max(1, len(raw) // 1024),
-                }
+                img = _image_dict_from_bytes(Path(tmp_path).read_bytes(), "image/png")
+                if img:
+                    return img, [], "", ""
             if out.startswith("FILE:"):
-                fp = Path(out[5:].strip())
-                if fp.is_file() and fp.suffix.lower() in _IMAGE_EXTS:
-                    raw = fp.read_bytes()
-                    if 0 < len(raw) <= 10 * 1024 * 1024:
-                        mime = mimetypes.guess_type(fp.name)[0] or "image/png"
-                        return {
-                            "mime_type": mime,
-                            "data_b64": base64.b64encode(raw).decode("ascii"),
-                            "size_kb": max(1, len(raw) // 1024),
-                        }
+                raw_files = out[5:].strip()
+                img = _image_dict_from_file_ref(raw_files)
+                if img:
+                    return img, [], "", ""
+                files = _parse_file_refs(raw_files)
+                if files:
+                    return None, files, "", ""
+            if out.startswith("TEXT:"):
+                txt = out[5:]
+                img = _image_dict_from_file_ref(txt)
+                if img:
+                    return img, [], "", ""
+                files = _parse_file_refs(txt)
+                if files:
+                    return None, files, "", ""
+                return None, [], txt, ""
         except Exception:
             pass
         finally:
@@ -1592,23 +1922,11 @@ def _grab_clipboard_image() -> Optional[dict]:
                 except Exception:
                     pass
     else:
-        for cmd in (
-            ["wl-paste", "--type", "image/png"],
-            ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"],
-            ["pngpaste", "-"],
-        ):
-            if shutil.which(cmd[0]):
-                try:
-                    proc = subprocess.run(cmd, capture_output=True, timeout=4)
-                    if proc.returncode == 0 and proc.stdout:
-                        raw = proc.stdout
-                        return {
-                            "mime_type": "image/png",
-                            "data_b64": base64.b64encode(raw).decode("ascii"),
-                            "size_kb": max(1, len(raw) // 1024),
-                        }
-                except Exception:
-                    pass
+        img, files, txt, cli_tool_found = _grab_linux_cli_clipboard_payload()
+        if img or files:
+            return img, files, "", ""
+        if txt:
+            return None, [], txt, ""
 
     try:
         import io
@@ -1617,27 +1935,52 @@ def _grab_clipboard_image() -> Optional[dict]:
         clip = ImageGrab.grabclipboard()
         if clip is not None:
             if isinstance(clip, list) and clip:
-                fp = Path(str(clip[0]))
-                if fp.is_file() and fp.suffix.lower() in _IMAGE_EXTS:
-                    raw = fp.read_bytes()
-                    mime = mimetypes.guess_type(fp.name)[0] or "image/png"
-                    return {
-                        "mime_type": mime,
-                        "data_b64": base64.b64encode(raw).decode("ascii"),
-                        "size_kb": max(1, len(raw) // 1024),
-                    }
+                joined = "\n".join(str(x) for x in clip)
+                img = _image_dict_from_file_ref(joined)
+                if img:
+                    return img, [], "", ""
+                files = _parse_file_refs(joined)
+                if files:
+                    return None, files, "", ""
             elif hasattr(clip, "save"):
                 buf = io.BytesIO()
                 clip.save(buf, format="PNG")
-                raw = buf.getvalue()
-                return {
-                    "mime_type": "image/png",
-                    "data_b64": base64.b64encode(raw).decode("ascii"),
-                    "size_kb": max(1, len(raw) // 1024),
-                }
+                img = _image_dict_from_bytes(buf.getvalue(), "image/png")
+                if img:
+                    return img, [], "", ""
     except Exception:
         pass
-    return None
+
+    if os.name != "nt":
+        img, files, txt, tk_ok = _grab_linux_toolkit_clipboard_payload()
+        if img or files:
+            return img, files, "", ""
+        if txt:
+            return None, [], txt, ""
+        if not cli_tool_found and not tk_ok:
+            if os.environ.get("WAYLAND_DISPLAY"):
+                return None, [], "", "Install wl-clipboard (`sudo apt install wl-clipboard`) to paste images on Wayland"
+            return None, [], "", "Install xclip (`sudo apt install xclip`) to paste images"
+
+    return None, [], "", "No image or file found in clipboard."
+
+
+def _grab_clipboard_image_with_status() -> tuple[Optional[dict], str]:
+    """Read an image or copied image file from clipboard, returning (image_dict, diagnostic_reason)."""
+    img, files, txt, reason = _grab_clipboard_payload()
+    if img:
+        return img, ""
+    if files:
+        return None, "Clipboard has non-image file(s); paste via Alt+V or Ctrl+V to attach."
+    if txt:
+        return None, "Clipboard contains text only (press Ctrl+V to paste text)."
+    return None, reason or "No image found in clipboard. Copy a screenshot or image file first."
+
+
+def _grab_clipboard_image() -> Optional[dict]:
+    """Read an image or copied image file from the system clipboard, returning {mime_type, data_b64, size_kb}."""
+    img, _ = _grab_clipboard_image_with_status()
+    return img
 
 
 if _HAS_PTK:
@@ -1722,6 +2065,118 @@ def _render_sessions_list(sessions: list[dict], current_session_id: str = "") ->
             print(f"  {mark} {i}. {title}  ({ago})  [{s.get('mode', 'agent')}]  {s.get('workspace_path', '')}")
 
 
+_NEWLINE_ESCAPE_SEQUENCES = (
+    "\x1b[27;2;13~",  # xterm modifyOtherKeys: Shift+Enter
+    "\x1b[27;3;13~",  # xterm modifyOtherKeys: Alt+Enter
+    "\x1b[27;5;13~",  # xterm modifyOtherKeys: Ctrl+Enter
+    "\x1b[27;6;13~",  # xterm modifyOtherKeys: Ctrl+Shift+Enter
+    "\x1b[13;2u",     # CSI-u / Kitty / WezTerm / Alacritty / VS Code: Shift+Enter
+    "\x1b[13;3u",     # CSI-u: Alt+Enter
+    "\x1b[13;5u",     # CSI-u: Ctrl+Enter
+    "\x1b[13;6u",     # CSI-u: Ctrl+Shift+Enter
+)
+
+
+_ALT_V_ESCAPE_SEQUENCES = (
+    "\x1b[27;3;118~",  # xterm modifyOtherKeys: Alt+v
+    "\x1b[27;3;86~",   # xterm modifyOtherKeys: Alt+Shift+V
+    "\x1b[118;3u",     # CSI-u: Alt+v
+    "\x1b[86;3u",      # CSI-u: Alt+Shift+V
+)
+
+
+def _register_multiline_newline_keys() -> None:
+    """Teach prompt_toolkit's VT100 parser to decode Shift+Enter/Ctrl+Enter and Alt+V sequences."""
+    try:
+        from prompt_toolkit.input import ansi_escape_sequences as _aes
+        from prompt_toolkit.input import vt100_parser as _vp
+        from prompt_toolkit.keys import Keys
+
+        for seq in _NEWLINE_ESCAPE_SEQUENCES:
+            _aes.ANSI_SEQUENCES[seq] = Keys.ControlJ
+        for seq in _ALT_V_ESCAPE_SEQUENCES:
+            _aes.ANSI_SEQUENCES[seq] = Keys.F20
+        if hasattr(_vp, "_IS_PREFIX_OF_LONGER_MATCH_CACHE"):
+            _vp._IS_PREFIX_OF_LONGER_MATCH_CACHE.clear()
+    except Exception:
+        pass
+
+
+def _build_prompt_key_bindings(on_paste_image=None, on_paste_text=None, on_paste_fallback=None):
+    """Build REPL prompt KeyBindings where Enter submits and Shift+Enter/Alt+Enter/Ctrl+J insert newlines."""
+    from prompt_toolkit.filters import in_paste_mode
+    from prompt_toolkit.keys import Keys
+
+    kb = KeyBindings()
+
+    @kb.add("c-m")
+    def _on_enter(event) -> None:
+        if in_paste_mode():
+            event.current_buffer.insert_text("\n")
+        else:
+            event.current_buffer.validate_and_handle()
+
+    @kb.add("c-j")
+    @kb.add("escape", "c-m")
+    @kb.add("escape", "c-j")
+    def _on_newline(event) -> None:
+        event.current_buffer.newline(copy_margin=False)
+
+    if on_paste_image is not None:
+        @kb.add("escape", "v")
+        @kb.add("escape", "V")
+        @kb.add("f20")
+        def _on_alt_v(event) -> None:
+            if not on_paste_image(event.current_buffer):
+                event.app.invalidate()
+
+        @kb.add("c-v")
+        def _on_ctrl_v(event) -> None:
+            if on_paste_image(event.current_buffer):
+                return
+            if on_paste_fallback is not None and on_paste_fallback(event.current_buffer):
+                return
+            try:
+                data = event.app.clipboard.get_data()
+                if data and data.text:
+                    event.current_buffer.paste_clipboard_data(data)
+                else:
+                    event.app.invalidate()
+            except Exception:
+                event.app.invalidate()
+
+    if on_paste_text is not None:
+        @kb.add(Keys.BracketedPaste)
+        def _on_bracketed_paste(event) -> None:
+            data = (event.data or "").replace("\r\n", "\n").replace("\r", "\n")
+            if not on_paste_text(event.current_buffer, data):
+                event.current_buffer.insert_text(data)
+
+    return kb
+
+
+@contextmanager
+def _modify_other_keys_mode():
+    """Temporarily ask compatible terminals to report Shift+Enter distinctly (modifyOtherKeys=1)."""
+    enabled = False
+    try:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            sys.stdout.write("\x1b[>4;1m")
+            sys.stdout.flush()
+            enabled = True
+    except Exception:
+        enabled = False
+    try:
+        yield
+    finally:
+        if enabled:
+            try:
+                sys.stdout.write("\x1b[>4;0m")
+                sys.stdout.flush()
+            except Exception:
+                pass
+
+
 def _run_cli() -> None:
     _configure_cli_logging()
     parser = argparse.ArgumentParser(description="Hyper Agent — interactive terminal coding agent")
@@ -1737,11 +2192,13 @@ def _run_cli() -> None:
     parser.add_argument("--sandbox", default=None, choices=["local", "docker"], help="Command execution sandbox mode")
     parser.add_argument("--resume", nargs="?", const="__pick__", default=None, help="Resume a previous ADK session (optional ID)")
     parser.add_argument("--setup", action="store_true", help="Run interactive provider/model setup on startup")
+    parser.add_argument("-V", "--version", action="version", version=f"hyperagent {__version__}")
     args = parser.parse_args()
 
     workspace_path = str(Path(args.path).resolve())
     profile_name = args.profile
-    _ensure_heavy_imports()
+    # Prewarm heavy imports in the background while the user reads/confirms startup prompt
+    threading.Thread(target=_ensure_heavy_imports, name="hyperagent-prewarm", daemon=True).start()
 
     try:
         if args.provider and args.model:
@@ -1782,6 +2239,7 @@ def _run_cli() -> None:
             pass
         return
 
+    _ensure_heavy_imports()
     session_id = uuid.uuid4().hex[:10]
     session_title = Path(workspace_path).name or session_id
     mode = args.mode
@@ -1817,6 +2275,7 @@ def _run_cli() -> None:
     last_reply: str = ""
     last_turn_changed_files: list[str] = []
     pending_images: list[dict] = []
+    clipboard_note: list[str] = [""]
     prof = get_profile(profile_name)
     active_model = prof.roles["CODER"].litellm_model() if prof and "CODER" in prof.roles else "unknown"
 
@@ -1831,36 +2290,68 @@ def _run_cli() -> None:
             "bottom-toolbar.text": "bg:#19191b #a1a1a6",
         })
 
-        kb = KeyBindings()
+        _register_multiline_newline_keys()
 
         def _attach_clipboard_image_to_buffer(buf) -> bool:
-            img = _grab_clipboard_image()
-            if not img:
+            img, files, txt, reason = _grab_clipboard_payload()
+            if img:
+                clipboard_note[0] = ""
+                idx = len(pending_images) + 1
+                img["label"] = f"Image #{idx}"
+                pending_images.append(img)
+                buf.insert_text(f"[Image #{idx}] ")
+                return True
+            if files:
+                clipboard_note[0] = ""
+                buf.insert_text(_format_attached_file_tokens(files, workspace_path) + " ")
+                return True
+            if txt:
+                clipboard_note[0] = "Clipboard has text (press Ctrl+V to paste)"
                 return False
-            idx = len(pending_images) + 1
-            img["label"] = f"Image #{idx}"
-            pending_images.append(img)
-            buf.insert_text(f"[Image #{idx}] ")
-            return True
+            clipboard_note[0] = reason
+            return False
 
-        @kb.add("escape", "v")
-        def _on_alt_v(event) -> None:
-            if not _attach_clipboard_image_to_buffer(event.current_buffer):
-                event.app.invalidate()
+        def _paste_clipboard_text_fallback(buf) -> bool:
+            _, _, txt, _ = _grab_clipboard_payload()
+            if txt:
+                clipboard_note[0] = ""
+                buf.insert_text(txt)
+                return True
+            return False
 
-        @kb.add("c-v")
-        def _on_ctrl_v(event) -> None:
-            if not _attach_clipboard_image_to_buffer(event.current_buffer):
-                event.current_buffer.paste_clipboard()
+        def _attach_pasted_image_path(buf, pasted_text: str) -> bool:
+            # Handle Ctrl+Shift+V / file drag-drop when pasting image or file path(s)/URIs
+            img = _image_dict_from_file_ref(pasted_text)
+            if img:
+                clipboard_note[0] = ""
+                idx = len(pending_images) + 1
+                img["label"] = f"Image #{idx}"
+                pending_images.append(img)
+                buf.insert_text(f"[Image #{idx}] ")
+                return True
+            files = _parse_file_refs(pasted_text)
+            if files:
+                clipboard_note[0] = ""
+                buf.insert_text(_format_attached_file_tokens(files, workspace_path) + " ")
+                return True
+            return False
+
+        kb = _build_prompt_key_bindings(
+            on_paste_image=_attach_clipboard_image_to_buffer,
+            on_paste_text=_attach_pasted_image_path,
+            on_paste_fallback=_paste_clipboard_text_fallback,
+        )
 
         def _bottom_toolbar():
             tok = last_budget.get("tokens_used", 0) if last_budget else 0
             usd = last_budget.get("usd_spent", 0.0) if last_budget else 0.0
             img_part = f"  │  <ansiyellow>{len(pending_images)} image(s) attached</ansiyellow>" if pending_images else ""
+            note_part = f"  │  <ansired>{html.escape(clipboard_note[0])}</ansired>" if clipboard_note[0] else ""
             return HTML(
                 f" <ansigreen>●</ansigreen> <b>{html.escape(session_title)}</b>  │  "
                 f"<ansicyan>{html.escape(active_model)}</ansicyan>  │  "
-                f"{mode} · {policy}  │  {tok:,} tok · ${usd:.4f}{img_part} "
+                f"{mode} · {policy}  │  {tok:,} tok · ${usd:.4f}{img_part}{note_part}  │  "
+                f"<ansigray>Enter send · Shift+Enter newline</ansigray> "
             )
 
         ptk_session = PromptSession(
@@ -1869,15 +2360,18 @@ def _run_cli() -> None:
             bottom_toolbar=_bottom_toolbar,
             style=ptk_style,
             key_bindings=kb,
+            multiline=True,
+            prompt_continuation=HTML("<ansibrightcyan><b>·</b></ansibrightcyan> "),
         )
 
     while True:
         try:
-            prompt = (
-                ptk_session.prompt(HTML("<ansibrightcyan><b>❯</b></ansibrightcyan> "))
-                if ptk_session
-                else input("❯ ")
-            ).strip()
+            if ptk_session:
+                with _modify_other_keys_mode():
+                    prompt = ptk_session.prompt(HTML("<ansibrightcyan><b>❯</b></ansibrightcyan> ")).strip()
+                clipboard_note[0] = ""
+            else:
+                prompt = input("❯ ").strip()
         except (EOFError, KeyboardInterrupt):
             _print("\nBye!", style="dim")
             break
@@ -2059,6 +2553,12 @@ def _run_cli() -> None:
                     repo = git.Repo(workspace_path)
                     repo.git.checkout("--", ".")
                     repo.git.clean("-fd")
+                    try:
+                        from .agents.adk.agents import invalidate_workspace_cache
+
+                        invalidate_workspace_cache(workspace_path)
+                    except Exception:
+                        pass
                     _print("Workspace restored to HEAD.\n", style="green")
                 except Exception as exc:
                     _print(f"Undo failed: {exc}\n", style="red")
@@ -2094,6 +2594,8 @@ def _run_cli() -> None:
                     tbl.add_column("Key", style="dim")
                     tbl.add_column("Value", style="white")
                     tbl.add_row("Session", f"{session_title} ({session_id})")
+                    tbl.add_row("Version", f"v{__version__}")
+                    tbl.add_row("Version", f"v{__version__}")
                     tbl.add_row("Workspace", workspace_path)
                     tbl.add_row("Model", f"[cyan]{active_model}[/cyan]")
                     tbl.add_row("Mode / Policy", f"{mode} · {policy}")
@@ -2103,7 +2605,7 @@ def _run_cli() -> None:
                     )
                     console.print(Panel(tbl, title="[bold]Session[/bold]", border_style="bright_black", box=box.ROUNDED, expand=False))
                 else:
-                    print(f"Session: {session_title} ({session_id}) | Model: {active_model} | Mode: {mode} · {policy}")
+                    print(f"Hyper Agent v{__version__} | Session: {session_title} ({session_id}) | Model: {active_model} | Mode: {mode} · {policy}")
                 continue
             if cmd == "/rename":
                 new_title = cmd_arg or input(f"New session name [{session_title}]: ").strip()
@@ -2172,6 +2674,7 @@ def _run_cli() -> None:
                     tbl = Table(box=None, show_header=False, padding=(0, 2))
                     tbl.add_column("Check", style="dim")
                     tbl.add_column("Status")
+                    tbl.add_row("Version", f"v{__version__}")
                     tbl.add_row("Workspace", workspace_path)
                     tbl.add_row("Git repo", "[green]✓ ok[/green]" if has_git else "[yellow]! not initialized[/yellow]")
                     tbl.add_row("ripgrep", "[green]✓ installed[/green]" if has_rg else "[yellow]! missing (Python fallback active)[/yellow]")
@@ -2180,6 +2683,7 @@ def _run_cli() -> None:
                     console.print(Panel(tbl, title="[bold]Environment Doctor[/bold]", border_style="bright_black", box=box.ROUNDED, expand=False))
                 else:
                     _print(
+                        f"  Version   : v{__version__}\n"
                         f"  Workspace : {workspace_path}\n"
                         f"  Git repo  : {'ok' if has_git else 'not initialized'}\n"
                         f"  ripgrep   : {'installed' if has_rg else 'missing (Python fallback)'}\n"
@@ -2188,7 +2692,7 @@ def _run_cli() -> None:
                     )
                 continue
             if cmd == "/paste":
-                img = _grab_clipboard_image()
+                img, files, txt, clip_msg = _grab_clipboard_payload()
                 if img:
                     idx = len(pending_images) + 1
                     img["label"] = f"Image #{idx}"
@@ -2198,8 +2702,14 @@ def _run_cli() -> None:
                         "Type your prompt to send it.\n",
                         style="green",
                     )
+                elif files:
+                    toks = _format_attached_file_tokens(files, workspace_path)
+                    _print(f"  Copied file(s) detected: {toks}\n  Include that @path in your prompt to attach.\n", style="cyan")
                 else:
-                    _print("  No image found in clipboard. Copy a screenshot or image file first.\n", style="yellow")
+                    _print(f"  {clip_msg or 'No image or file found in clipboard.'}\n", style="yellow")
+                continue
+            if cmd == "/version":
+                _print(f"  Hyper Agent v{__version__}\n", style="cyan")
                 continue
             if cmd == "/clear":
                 delete_ide_session(session_id)

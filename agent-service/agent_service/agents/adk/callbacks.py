@@ -13,6 +13,7 @@ from ..ide.tools_registry import (
     ApprovalPolicy,
     is_outside_workspace,
     requires_approval,
+    validate_write_tool_call,
 )
 from .llm_adapter import discovery_cache_key, get_runtime
 
@@ -73,6 +74,17 @@ def before_tool_callback(
     workspace_path = str(state.get("workspace_path", ""))
     policy: ApprovalPolicy = state.get("approval_policy", "safe")  # type: ignore[assignment]
     allow_external = bool(state.get("allow_external_paths", False))
+
+    # Dry-run write tools before pausing for approval so broken/no-op edits self-correct immediately
+    if tool_context.tool_confirmation is None:
+        write_err = validate_write_tool_call(
+            workspace_path,
+            tool.name,
+            args,
+            allow_external_paths=allow_external,
+        )
+        if write_err:
+            return {"error": write_err}
 
     if requires_approval(
         tool.name,
@@ -143,11 +155,15 @@ def after_tool_callback(
             from .agents import invalidate_workspace_cache
 
             invalidate_workspace_cache(str(tool_context.state.get("workspace_path", "")))
+        err_msg = ""
+        if isinstance(tool_response, dict) and tool_response.get("error"):
+            err_msg = str(tool_response["error"]).splitlines()[0][:240]
         runtime.emit({
             "type": "tool_end",
             "name": tool.name,
             "args": dict(args),
             "modified": modified,
+            "error": err_msg,
             "agent": tool_context.agent_name,
         })
     return None

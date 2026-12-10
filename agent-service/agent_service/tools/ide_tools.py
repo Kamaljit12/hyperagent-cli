@@ -6,6 +6,7 @@ import atexit
 import difflib
 import logging
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -189,6 +190,21 @@ def _locate_unique_block(original: str, old_text: str) -> tuple[str, str]:
     raise ValueError(msg)
 
 
+_LINE_NUM_PREFIX_RE = re.compile(r"^\s*\d+\| ?")
+
+
+def _strip_line_prefixes(text: str) -> tuple[str, bool]:
+    """Strip '12| ' read_files prefixes if every non-empty line carries one."""
+    lines = text.splitlines(keepends=True)
+    non_empty = [ln for ln in lines if ln.strip()]
+    if not non_empty or not all(_LINE_NUM_PREFIX_RE.match(ln) for ln in non_empty):
+        return text, False
+    cleaned = "".join(
+        _LINE_NUM_PREFIX_RE.sub("", ln, count=1) if ln.strip() else ln for ln in lines
+    )
+    return cleaned, True
+
+
 def _first_nonempty_indent(text: str) -> str:
     for line in text.splitlines():
         if line.strip():
@@ -203,7 +219,7 @@ def _reindent_replacement(matched: str, old_text: str, new_text: str) -> str:
     if m_indent == o_indent:
         return new_text
     n_indent = _first_nonempty_indent(new_text)
-    if n_indent and n_indent != o_indent and n_indent.startswith(m_indent):
+    if n_indent and len(n_indent) > len(o_indent) and n_indent.startswith(m_indent):
         return new_text
 
     out_lines: list[str] = []
@@ -213,9 +229,7 @@ def _reindent_replacement(matched: str, old_text: str, new_text: str) -> str:
             continue
         if o_indent and line.startswith(o_indent):
             line = line[len(o_indent) :]
-        if not line.startswith(m_indent):
-            line = m_indent + line
-        out_lines.append(line)
+        out_lines.append(m_indent + line)
     return "".join(out_lines)
 
 
@@ -230,7 +244,20 @@ def apply_search_replace_edits(original: str, edits: list[dict]) -> str:
         try:
             matched, eol = _locate_unique_block(working, old_t)
         except ValueError as exc:
-            raise ValueError(f"Edit #{idx + 1}: {exc}" if len(edits) > 1 else str(exc)) from exc
+            stripped_old, did_strip = _strip_line_prefixes(old_t)
+            if did_strip and stripped_old.strip() and "not found" in str(exc):
+                try:
+                    matched, eol = _locate_unique_block(working, stripped_old)
+                    old_t = stripped_old
+                    stripped_new, new_had_prefix = _strip_line_prefixes(new_t)
+                    if new_had_prefix:
+                        new_t = stripped_new
+                except ValueError as retry_exc:
+                    raise ValueError(
+                        f"Edit #{idx + 1}: {retry_exc}" if len(edits) > 1 else str(retry_exc)
+                    ) from retry_exc
+            else:
+                raise ValueError(f"Edit #{idx + 1}: {exc}" if len(edits) > 1 else str(exc)) from exc
         adjusted_new = _reindent_replacement(matched, old_t, new_t)
         if eol == "\r\n":
             working = (

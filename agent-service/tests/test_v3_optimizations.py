@@ -2,7 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -313,3 +313,126 @@ def test_m5_indent_preserving_replace_syntax_line_numbers_and_snapshot_prune(tmp
         removed = editor_mod.prune_snapshot_dir(max_age_seconds=3600, max_files=2)
     assert removed == 4
     assert sorted(p.name for p in snap_dir.glob("*.snap")) == ["f3.snap", "f4.snap"]
+
+
+def test_re_audit_nested_reindent_line_prefix_recovery_and_multiagent_turn(tmp_path: Path):
+    from agent_service.agents.adk import agents as adk_agents
+    from agent_service.agents.adk import runner as adk_runner
+    from agent_service.agents.ide import run_ide_turn
+    from agent_service.llm.router import LLMResponse
+    from agent_service.tools.ide_tools import search_replace
+
+    # 1. Nested indent preservation when old_text uses 2-space indent for a 4-space block
+    nested = tmp_path / "nested.py"
+    nested.write_text(
+        "def run(flag):\n"
+        "    if flag:\n"
+        "        x = 1\n"
+        "        return x\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    search_replace(
+        tmp_path,
+        "nested.py",
+        old_text="  if flag:\n      x = 1\n      return x",
+        new_text="  if flag:\n      x = 2\n      return x + 1",
+    )
+    assert (
+        "def run(flag):\n"
+        "    if flag:\n"
+        "        x = 2\n"
+        "        return x + 1\n"
+        "    return 0\n"
+    ) == nested.read_text(encoding="utf-8")
+
+    # 2. Automatic recovery when LLM copies 'N| ' prefixes from read_files/read_file_lines
+    search_replace(
+        tmp_path,
+        "nested.py",
+        old_text="3|         x = 2\n4|         return x + 1",
+        new_text="3|         x = 9\n4|         return x * 2",
+    )
+    assert "        x = 9\n        return x * 2\n" in nested.read_text(encoding="utf-8")
+
+    # 3. Multi-agent (small_ws=False) ADK turn with ContextCacheConfig executes cleanly end-to-end
+    for i in range(7):
+        (tmp_path / f"extra_{i}.py").write_text(f"val_{i} = {i}\n", encoding="utf-8")
+    adk_agents.invalidate_workspace_cache()
+
+    db_file = tmp_path / "multi_turn_audit.db"
+    reply = LLMResponse(
+        content="Checked multi-agent setup cleanly.",
+        tool_calls=[],
+        model_used="openai/gpt-4.1",
+        prompt_tokens=100,
+        completion_tokens=10,
+        cost_usd=0.001,
+        latency_ms=3,
+    )
+    with (
+        patch.object(adk_runner, "_adk_db_url", return_value=f"sqlite+aiosqlite:///{db_file.as_posix()}"),
+        patch("agent_service.agents.ide.graph._resolve_budget", return_value=RunBudget(max_tokens=10000, max_usd=1.0, max_wallclock_seconds=60, max_retries=1)),
+        patch("agent_service.agents.ide.graph._router.complete_with_tools", AsyncMock(return_value=reply)),
+    ):
+        res = run_ide_turn("audit-multi-1", str(tmp_path), "Inspect the codebase", mode="agent", engine="adk")
+    assert res["status"] == "completed"
+    assert "Checked multi-agent setup cleanly." in res["reply"]
+
+
+def test_broken_or_noop_edits_fail_before_approval_and_tool_errors_render(tmp_path: Path, capsys):
+    from agent_service import cli
+    from agent_service.agents.adk.callbacks import before_tool_callback
+    from agent_service.agents.adk.llm_adapter import AdkTurnRuntime, clear_runtime, register_runtime
+
+    css = tmp_path / "style.css"
+    css.write_text("body { color: #111; }\n", encoding="utf-8")
+
+    rt = AdkTurnRuntime(
+        session_id="s-dryrun",
+        budget=RunBudget(max_tokens=1000, max_usd=1.0, max_wallclock_seconds=60, max_retries=1),
+    )
+    register_runtime(rt)
+    try:
+        req_conf = MagicMock()
+        ctx = SimpleNamespace(
+            state={"session_id": "s-dryrun", "workspace_path": str(tmp_path), "approval_policy": "safe"},
+            function_call_id="fc_dry",
+            agent_name="hyper_orchestrator",
+            tool_confirmation=None,
+            request_confirmation=req_conf,
+        )
+
+        # 1. Missing old_text fails immediately WITHOUT interrupting user for approval
+        bad = before_tool_callback(
+            SimpleNamespace(name="search_replace"),
+            {"file_path": "style.css", "old_text": "does-not-exist", "new_text": "x"},
+            ctx,
+        )
+        assert bad is not None and "error" in bad and "not found" in bad["error"]
+        assert req_conf.call_count == 0
+
+        # 2. No-op edit (identical content) fails immediately WITHOUT approval
+        noop = before_tool_callback(
+            SimpleNamespace(name="search_replace"),
+            {"file_path": "style.css", "old_text": "color: #111;", "new_text": "color: #111;"},
+            ctx,
+        )
+        assert noop is not None and "No changes made" in noop["error"]
+        assert req_conf.call_count == 0
+
+        # 3. Valid edit proceeds to request_confirmation with non-empty diff preview
+        ok = before_tool_callback(
+            SimpleNamespace(name="search_replace"),
+            {"file_path": "style.css", "old_text": "color: #111;", "new_text": "color: #222;"},
+            ctx,
+        )
+        assert ok is not None and ok.get("pending_confirmation") is True
+        assert req_conf.call_count == 1
+    finally:
+        clear_runtime("s-dryrun")
+
+    # 4. _StreamDisplay prints tool_end error cleanly instead of staying silent
+    disp = cli._StreamDisplay()
+    disp.on_event({"type": "tool_end", "name": "search_replace", "modified": [], "error": "old_text not found"})
+    assert "old_text not found" in capsys.readouterr().out

@@ -35,6 +35,8 @@ from ...tools import (
     stop_background_command,
     verify_project,
 )
+from ...tools.editor import _validate_syntax
+from ...tools.ide_tools import apply_search_replace_edits
 
 log = logging.getLogger(__name__)
 
@@ -485,6 +487,93 @@ def is_outside_workspace(workspace_path: str, tool_name: str, args: dict) -> str
                 resolved = home_candidate
         if not resolved.is_relative_to(root):
             return str(resolved)
+    return None
+
+
+def validate_write_tool_call(
+    workspace_path: str,
+    tool_name: str,
+    args: dict,
+    *,
+    allow_external_paths: bool = False,
+) -> str | None:
+    """
+    Dry-run validation for write tools before requesting user approval.
+    Returns an actionable error string if the edit would fail or make zero changes, else None.
+    """
+    if not workspace_path or tool_name not in WRITE_TOOLS:
+        return None
+    try:
+        if tool_name == "search_replace":
+            rel = str(args.get("file_path", ""))
+            fp = _resolve_target_path(workspace_path, rel, allow_external_paths)
+            if not fp.is_file():
+                return f"File not found: {rel}. Call list_files or read_files first."
+            original = fp.read_text(encoding="utf-8")
+            edits = args.get("edits")
+            edit_list = (
+                edits
+                if isinstance(edits, list) and edits
+                else [{"old_text": args.get("old_text", ""), "new_text": args.get("new_text", "")}]
+            )
+            new_source = apply_search_replace_edits(original, edit_list)
+            if new_source == original:
+                return f"No changes made: '{rel}' already matches the proposed edit."
+            ok, err = _validate_syntax(fp, new_source)
+            if not ok:
+                return err
+            return None
+
+        if tool_name == "replace_lines":
+            rel = str(args.get("file_path", ""))
+            fp = _resolve_target_path(workspace_path, rel, allow_external_paths)
+            if not fp.is_file():
+                return f"File not found: {rel}"
+            start_line = int(args["start_line"])
+            end_line = int(args["end_line"])
+            if start_line < 1 or end_line < start_line:
+                return f"Invalid line range [{start_line}, {end_line}] for {rel}."
+            original = fp.read_text(encoding="utf-8")
+            lines = original.splitlines(keepends=True)
+            if start_line > len(lines):
+                return f"start_line ({start_line}) exceeds file length ({len(lines)}) in {rel}."
+            new_content = str(args["new_content"])
+            rep = new_content if new_content.endswith("\n") else new_content + "\n"
+            new_source = "".join(lines[: start_line - 1]) + rep + "".join(lines[end_line:])
+            if new_source == original:
+                return f"No changes made: '{rel}' lines {start_line}-{end_line} already match."
+            ok, err = _validate_syntax(fp, new_source)
+            if not ok:
+                return err
+            return None
+
+        if tool_name == "create_file":
+            rel = str(args.get("file_path", ""))
+            fp = _resolve_target_path(workspace_path, rel, allow_external_paths)
+            content = str(args.get("content", ""))
+            if fp.is_file() and fp.read_text(encoding="utf-8", errors="ignore") == content:
+                return f"No changes made: '{rel}' already has identical content."
+            ok, err = _validate_syntax(fp, content)
+            if not ok:
+                return err
+            return None
+
+        if tool_name == "delete_file":
+            rel = str(args.get("file_path", ""))
+            fp = _resolve_target_path(workspace_path, rel, allow_external_paths)
+            if not fp.exists():
+                return f"File not found: {rel}"
+            return None
+
+        if tool_name == "move_file":
+            src_rel = str(args.get("source_path", ""))
+            src = _resolve_target_path(workspace_path, src_rel, allow_external_paths)
+            _resolve_target_path(workspace_path, str(args.get("dest_path", "")), allow_external_paths)
+            if not src.exists():
+                return f"Source not found: {src_rel}"
+            return None
+    except Exception as exc:
+        return str(exc)
     return None
 
 

@@ -345,3 +345,149 @@ def test_collapsed_approval_toggles_with_v_and_ptk_widget(tmp_path: Path, capsys
         choice = cli._ptk_approval_prompt(str(tmp_path), [tc], has_outside=False, allow_label="Allow all file edits this session")
     assert choice == "y"
     assert len(captured_apps) == 1
+
+
+def test_multiline_shift_enter_inserts_newline_and_enter_submits():
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    cli._register_multiline_newline_keys()
+    kb = cli._build_prompt_key_bindings()
+
+    with create_pipe_input() as pipe_in:
+        session = cli.PromptSession(
+            input=pipe_in,
+            output=DummyOutput(),
+            key_bindings=kb,
+            multiline=True,
+        )
+        # Shift+Enter via CSI-u (\x1b[13;2u), modifyOtherKeys (\x1b[27;2;13~), Ctrl+J (\n), then Enter (\r)
+        pipe_in.send_text("first line\x1b[13;2usecond line\x1b[27;2;13~third line\nfourth line\r")
+        result = session.prompt("❯ ")
+
+    assert result == "first line\nsecond line\nthird line\nfourth line"
+
+
+def test_alt_v_and_clipboard_image_paste_wayland_uri_and_fallback(tmp_path: Path):
+    import base64
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    # 1. File URI decoding for copied image files (e.g. Nautilus/Dolphin Ctrl+C)
+    img_path = tmp_path / "shot.png"
+    png_bytes = b"\x89PNG\r\n\x1a\nfake-png-data"
+    img_path.write_bytes(png_bytes)
+
+    parsed = cli._image_dict_from_file_ref(f"file://{img_path.as_posix()}\n")
+    assert parsed is not None
+    assert parsed["mime_type"] == "image/png"
+    assert base64.b64decode(parsed["data_b64"]) == png_bytes
+
+    # 2. Toolkit clipboard fallback parses PNG output cleanly when wl-paste/xclip are absent
+    fake_proc = SimpleNamespace(
+        returncode=0,
+        stdout="PNG:" + base64.b64encode(png_bytes).decode("ascii"),
+        stderr="",
+    )
+    with (
+        patch("agent_service.cli.os.name", "posix"),
+        patch("agent_service.cli.shutil.which", return_value=None),
+        patch("agent_service.cli.subprocess.run", return_value=fake_proc),
+    ):
+        grabbed, msg = cli._grab_clipboard_image_with_status()
+    assert grabbed is not None
+    assert grabbed["mime_type"] == "image/png"
+    assert msg == ""
+
+    # 3. Alt+v, Alt+Shift+V, and CSI-u Alt+V (\x1b[118;3u) all invoke on_paste_image in PromptSession
+    cli._register_multiline_newline_keys()
+    attached: list[int] = []
+
+    def fake_paste_image(buf) -> bool:
+        attached.append(len(attached) + 1)
+        buf.insert_text(f"[Image #{len(attached)}] ")
+        return True
+
+    def fake_paste_text(buf, txt: str) -> bool:
+        ref = cli._image_dict_from_file_ref(txt)
+        if ref:
+            attached.append(len(attached) + 1)
+            buf.insert_text(f"[Image #{len(attached)}] ")
+            return True
+        return False
+
+    kb = cli._build_prompt_key_bindings(
+        on_paste_image=fake_paste_image,
+        on_paste_text=fake_paste_text,
+    )
+    with create_pipe_input() as pipe_in:
+        session = cli.PromptSession(
+            input=pipe_in,
+            output=DummyOutput(),
+            key_bindings=kb,
+            multiline=True,
+        )
+        # Send Alt+v (\x1bv), CSI-u Alt+v (\x1b[118;3u), modifyOtherKeys Alt+V (\x1b[27;3;86~),
+        # and bracketed paste of image path, then Enter (\r)
+        pipe_in.send_text(
+            f"\x1bv\x1b[118;3u\x1b[27;3;86~\x1b[200~{img_path.as_posix()}\x1b[201~check this\r"
+        )
+        res = session.prompt("❯ ")
+
+    assert attached == [1, 2, 3, 4]
+    assert res == "[Image #1] [Image #2] [Image #3] [Image #4] check this"
+
+
+def test_version_display_in_banner_and_flag(tmp_path: Path, capsys):
+    import subprocess
+    from agent_service import __version__
+
+    # 1. Banner renders current version cleanly
+    cli._print_banner(str(tmp_path), "openai/gpt-4.1", "agent", "safe", engine="adk")
+    banner_out = capsys.readouterr().out
+    assert f"v{__version__}" in banner_out
+
+    # 2. --version flag exits 0 quickly and prints hyperagent version
+    proc = subprocess.run(
+        [sys.executable, "-m", "agent_service.cli", "--version"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert proc.returncode == 0
+    assert __version__ in (proc.stdout + proc.stderr)
+
+
+def test_ctrl_v_no_crash_and_any_file_paste(tmp_path: Path):
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    code_file = ws / "app.py"
+    code_file.write_text("print('hi')\n", encoding="utf-8")
+    outside_file = tmp_path / "notes.txt"
+    outside_file.write_text("external note\n", encoding="utf-8")
+
+    # 1. File ref parsing & formatting inside vs outside workspace
+    refs = cli._parse_file_refs(f"file://{code_file.as_posix()}\n{outside_file.as_posix()}\n")
+    assert refs == [code_file, outside_file]
+    formatted = cli._format_attached_file_tokens(refs, str(ws))
+    assert "@app.py" in formatted
+    assert str(outside_file.resolve()) in formatted
+
+    # 2. Ctrl+V (\x16) when no image is attached does not crash with paste_clipboard AttributeError
+    kb = cli._build_prompt_key_bindings(
+        on_paste_image=lambda buf: False,
+        on_paste_fallback=lambda buf: (buf.insert_text("pasted text "), True)[1],
+    )
+    with create_pipe_input() as pipe_in:
+        session = cli.PromptSession(
+            input=pipe_in,
+            output=DummyOutput(),
+            key_bindings=kb,
+            multiline=True,
+        )
+        pipe_in.send_text("\x16hello\r")
+        out = session.prompt("❯ ")
+    assert out == "pasted text hello"
