@@ -491,3 +491,96 @@ def test_ctrl_v_no_crash_and_any_file_paste(tmp_path: Path):
         pipe_in.send_text("\x16hello\r")
         out = session.prompt("❯ ")
     assert out == "pasted text hello"
+
+
+def test_kitty_csiu_keys_backslash_newline_and_alt_enter():
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    cli._register_multiline_newline_keys()
+    kb = cli._build_prompt_key_bindings()
+
+    with create_pipe_input() as pipe_in:
+        session = cli.PromptSession(
+            input=pipe_in,
+            output=DummyOutput(),
+            key_bindings=kb,
+            multiline=True,
+        )
+        # Backslash + Enter (\r), Alt+Enter (\x1b\r), KP Shift+Enter (\x1b[57414;2u),
+        # CSI-u Backspace (\x1b[127u) deleting 'X', then CSI-u Enter (\x1b[13u) submitting
+        pipe_in.send_text("one\\\rtwo\x1b\rthree\x1b[57414;2ufourX\x1b[127u\x1b[13u")
+        out = session.prompt("❯ ")
+
+    assert out == "one\ntwo\nthree\nfour"
+
+
+def test_configure_model_reuses_saved_api_key_when_skipped_and_updates_when_given(tmp_path: Path):
+    from agent_service.llm import profile_store as ps
+
+    local_cfg = tmp_path / "profiles.json"
+    saved_store: dict[str, LLMProfile] = {}
+
+    def fake_get(name: str):
+        return saved_store.get(name)
+
+    def fake_save(prof: LLMProfile) -> LLMProfile:
+        saved_store[prof.profile] = ps.LLMProfile.model_validate(prof.model_dump())
+        for rc in prof.roles.values():
+            if rc.api_key:
+                bucket = ps._provider_key_bucket(rc.provider, rc.api_base)
+                saved_store[prof.profile].provider_keys[bucket] = rc.api_key
+        return saved_store[prof.profile]
+
+    # Seed initial Gemini profile with key AIzaOldKey1234
+    fake_save(
+        LLMProfile(
+            profile="default",
+            roles={
+                "CODER": RoleConfig(provider="gemini", model="gemini-2.5-flash", api_key="AIzaOldKey1234"),
+                "ARCHITECT": RoleConfig(provider="gemini", model="gemini-2.5-flash", api_key="AIzaOldKey1234"),
+                "SELF_CORRECT": RoleConfig(provider="gemini", model="gemini-2.5-flash", api_key="AIzaOldKey1234"),
+            },
+        )
+    )
+
+    with (
+        patch.object(ps, "_LOCAL_CONFIG_PATH", local_cfg),
+        patch("agent_service.cli.get_profile", side_effect=fake_get),
+        patch("agent_service.cli.save_profile", side_effect=fake_save),
+    ):
+        # 1. Switch Gemini model and press Enter on API key -> reuses AIzaOldKey1234
+        with (
+            patch("builtins.input", side_effect=["3", "gemini-3.5-flash-lite", "", "", ""]),
+            patch("agent_service.cli.getpass.getpass", return_value=""),
+        ):
+            p1 = cli.configure_model_interactive("default")
+        assert p1.roles["CODER"].model == "gemini-3.5-flash-lite"
+        assert p1.roles["CODER"].api_key == "AIzaOldKey1234"
+
+        # 2. Switch to local Ollama temporarily, then switch back to Gemini skipping key -> still has AIzaOldKey1234!
+        with (
+            patch("builtins.input", side_effect=["1", "http://localhost:11434", "qwen2.5-coder:latest", "", "", ""]),
+            patch("agent_service.cli._fetch_ollama_models", return_value=[]),
+        ):
+            p_ollama = cli.configure_model_interactive("default")
+        assert p_ollama.roles["CODER"].provider == "ollama_chat"
+        assert p_ollama.provider_keys["gemini"] == "AIzaOldKey1234"
+
+        with (
+            patch("builtins.input", side_effect=["3", "gemini-2.5-pro", "", "", ""]),
+            patch("agent_service.cli.getpass.getpass", return_value=""),
+        ):
+            p_back = cli.configure_model_interactive("default")
+        assert p_back.roles["CODER"].model == "gemini-2.5-pro"
+        assert p_back.roles["CODER"].api_key == "AIzaOldKey1234"
+
+        # 3. Provide a new key explicitly -> replaces saved key
+        with (
+            patch("builtins.input", side_effect=["3", "gemini-2.5-pro", "", "", ""]),
+            patch("agent_service.cli.getpass.getpass", return_value="AIzaBrandNewKey9999"),
+        ):
+            p_new = cli.configure_model_interactive("default")
+        assert p_new.roles["CODER"].api_key == "AIzaBrandNewKey9999"
+        assert p_new.provider_keys["gemini"] == "AIzaBrandNewKey9999"
+        assert "BrandNewKey" not in p_new.masked().provider_keys["gemini"]

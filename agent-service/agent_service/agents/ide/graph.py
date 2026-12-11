@@ -640,8 +640,9 @@ def run_ide_turn(
                     messages = list(prev.get("messages", []))
             except Exception as exc:
                 log.warning("[ide:%s] Auto-compact skipped: %s", session_id, exc)
-        budget = get_budget(prev) if "budget" in prev else _resolve_budget(llm_profile)
-        budget.refresh_turn_timer(min_wallclock_seconds=86400)
+        fresh_budget = _resolve_budget(llm_profile)
+        budget = get_budget(prev) if "budget" in prev else fresh_budget
+        budget.begin_new_turn(fresh_limits=fresh_budget, min_wallclock_seconds=86400)
         session_started_at = prev.get("session_started_at") or time.time()
         messages.append({"role": "user", "content": user_content})
         state = {
@@ -661,7 +662,7 @@ def run_ide_turn(
         }
     else:
         budget = _resolve_budget(llm_profile)
-        budget.refresh_turn_timer(min_wallclock_seconds=86400)
+        budget.begin_new_turn(min_wallclock_seconds=86400)
         state = {
             "session_id": session_id,
             "session_started_at": time.time(),

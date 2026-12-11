@@ -436,3 +436,100 @@ def test_broken_or_noop_edits_fail_before_approval_and_tool_errors_render(tmp_pa
     disp = cli._StreamDisplay()
     disp.on_event({"type": "tool_end", "name": "search_replace", "modified": [], "error": "old_text not found"})
     assert "old_text not found" in capsys.readouterr().out
+
+
+def test_resumed_exhausted_session_budget_resets_per_turn_and_cooldown_scopes_key(tmp_path: Path):
+    from agent_service.agents.adk import runner as adk_runner
+    from agent_service.agents.ide import run_ide_turn
+    from agent_service.llm import router as router_mod
+    from agent_service.llm.budget import BudgetExceededError, RunBudget
+    from agent_service.llm.router import LLMResponse, _cooldown_key, _in_cooldown, _mark_cooldown
+
+    # 1. Cooldown is scoped by API key tail so replacing an exhausted key is never penalized
+    router_mod._PROVIDER_COOLDOWNS.clear()
+    old_key_cfg = RoleConfig(provider="gemini", model="gemini-3.5-flash-lite", api_key="AIzaOldKey111111")
+    new_key_cfg = RoleConfig(provider="gemini", model="gemini-3.5-flash-lite", api_key="AIzaNewKey222222")
+    _mark_cooldown(old_key_cfg)
+    assert _in_cooldown(old_key_cfg) is True
+    assert _in_cooldown(new_key_cfg) is False
+    assert _cooldown_key(old_key_cfg) != _cooldown_key(new_key_cfg)
+
+    # 2. Seed an ADK session whose persisted budget already exceeded 1.5M tokens
+    db_file = tmp_path / "exhausted_session.db"
+    db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
+
+    async def _seed_exhausted():
+        svc = adk_runner.DatabaseSessionService(db_url=db_url)
+        try:
+            await svc.create_session(
+                app_name=adk_runner._APP_NAME,
+                user_id=adk_runner._USER_ID,
+                session_id="sess-exhausted",
+                state={
+                    "session_id": "sess-exhausted",
+                    "workspace_path": str(tmp_path),
+                    "mode": "ask",
+                    "approval_policy": "safe",
+                    "llm_profile": "default",
+                    "budget": RunBudget(
+                        max_tokens=1_500_000,
+                        max_usd=5.0,
+                        max_wallclock_seconds=86400,
+                        max_retries=3,
+                        tokens_used=1_511_671,
+                        usd_spent=0.45,
+                    ).model_dump(),
+                    "llm_calls": [],
+                    "changed_files": [],
+                    "steps": [],
+                },
+            )
+        finally:
+            await svc.close()
+
+    adk_runner._run_coro(_seed_exhausted())
+
+    # Continuing that same session with a fresh turn must succeed (not fail at 1511671/1500000)
+    reply = LLMResponse(
+        content="Hello! Ready to continue.",
+        tool_calls=[],
+        model_used="gemini/gemini-3.5-flash-lite",
+        prompt_tokens=200,
+        completion_tokens=10,
+        cost_usd=0.0,
+        latency_ms=2,
+    )
+
+    profile = LLMProfile(
+        profile="default",
+        roles={"ARCHITECT": new_key_cfg, "CODER": new_key_cfg, "SELF_CORRECT": new_key_cfg},
+        budget=BudgetConfig(max_tokens=1_500_000, max_usd=5.0, max_retries=3),
+    )
+
+    async def fake_acompletion(**kwargs):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=reply.content, tool_calls=[]))],
+            usage=SimpleNamespace(prompt_tokens=200, completion_tokens=10),
+        )
+
+    with (
+        patch.object(adk_runner, "_adk_db_url", return_value=db_url),
+        patch("agent_service.agents.ide.graph._resolve_budget", return_value=RunBudget(max_tokens=1_500_000, max_usd=5.0, max_wallclock_seconds=86400, max_retries=3)),
+        patch("agent_service.llm.router.get_or_fallback", return_value=profile),
+        patch("agent_service.llm.router.litellm.acompletion", side_effect=fake_acompletion),
+    ):
+        res = run_ide_turn("sess-exhausted", str(tmp_path), "Hii", mode="ask", engine="adk")
+
+    assert res["status"] == "completed"
+    assert res["error_message"] is None
+    assert "Ready to continue" in res["reply"]
+    # Cumulative session count preserved & incremented, while per-turn check protects inside a turn
+    assert res["budget"]["tokens_used"] == 1_511_671 + 210
+
+    # 3. Within a single turn, exceeding max_tokens still raises BudgetExceededError
+    b = RunBudget(max_tokens=500, max_usd=5.0, max_wallclock_seconds=60, max_retries=1, tokens_used=9999)
+    b.begin_new_turn()
+    b.check_not_exceeded()
+    b.record_call(tokens=500, cost_usd=0.0)
+    with pytest.raises(BudgetExceededError, match="token limit reached \\(500/500\\)"):
+        b.check_not_exceeded()

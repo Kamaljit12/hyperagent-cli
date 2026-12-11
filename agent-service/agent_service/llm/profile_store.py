@@ -88,21 +88,46 @@ class BudgetConfig(BaseModel):
     max_retries: int = 3
 
 
+def _provider_key_bucket(provider: str, api_base: str = "") -> str:
+    prov = (provider or "").strip().lower()
+    if prov in ("ollama", "ollama_chat") and "ollama.com" in (api_base or "").lower():
+        return "ollama_cloud"
+    if prov == "ollama":
+        return "ollama_chat"
+    return prov
+
+
 class LLMProfile(BaseModel):
     profile: str
     roles: dict[str, RoleConfig]   # ARCHITECT | CODER | SELF_CORRECT | EMBEDDER
+    provider_keys: dict[str, str] = {}
     budget: BudgetConfig = BudgetConfig()
     created_at: str = ""
     updated_at: str = ""
 
     def masked(self) -> "LLMProfile":
         """Return a safe copy for API responses — keys partially hidden."""
+        masked_keys = {
+            k: ((v[:4] + "…" + v[-4:]) if len(v) > 8 else ("****" if v else ""))
+            for k, v in self.provider_keys.items()
+        }
         return self.model_copy(update={
-            "roles": {k: v.masked() for k, v in self.roles.items()}
+            "roles": {k: v.masked() for k, v in self.roles.items()},
+            "provider_keys": masked_keys,
         })
 
     def get_role(self, role: str) -> Optional[RoleConfig]:
         return self.roles.get(role)
+
+    def saved_api_key(self, provider: str, api_base: str = "") -> str:
+        """Return the saved API key for provider/api_base from provider_keys or existing roles."""
+        bucket = _provider_key_bucket(provider, api_base)
+        if bucket in self.provider_keys and self.provider_keys[bucket]:
+            return self.provider_keys[bucket]
+        for rc in self.roles.values():
+            if rc.api_key and _provider_key_bucket(rc.provider, rc.api_base) == bucket:
+                return rc.api_key
+        return ""
 
 
 # ── Redis connection ───────────────────────────────────────────────────────────
@@ -116,9 +141,14 @@ def _conn() -> redis_lib.Redis:
 def save(profile: LLMProfile) -> LLMProfile:
     """Create or update a profile. Returns the saved profile."""
     now = datetime.now(timezone.utc).isoformat()
+    merged_keys = dict(profile.provider_keys)
+    for rc in profile.roles.values():
+        if rc.api_key:
+            merged_keys[_provider_key_bucket(rc.provider, rc.api_base)] = rc.api_key
+    update_fields: dict = {"updated_at": now, "provider_keys": merged_keys}
     if not profile.created_at:
-        profile = profile.model_copy(update={"created_at": now})
-    profile = profile.model_copy(update={"updated_at": now})
+        update_fields["created_at"] = now
+    profile = profile.model_copy(update=update_fields)
 
     try:
         r = _conn()

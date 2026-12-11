@@ -237,8 +237,61 @@ def _fetch_ollama_models(base_url: str) -> list[str]:
         return []
 
 
+_PROVIDER_ENV_VARS = {
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "groq": ("GROQ_API_KEY",),
+    "mistral": ("MISTRAL_API_KEY",),
+    "ollama_cloud": ("OLLAMA_API_KEY",),
+}
+
+
+def _resolve_saved_api_key(existing: Optional[LLMProfile], provider: str, api_base: str = "") -> str:
+    if existing is not None:
+        key = existing.saved_api_key(provider, api_base)
+        if key:
+            return key
+    return ""
+
+
+def _matching_env_key(provider: str, api_base: str = "") -> tuple[str, str]:
+    key_bucket = "ollama_cloud" if "ollama.com" in (api_base or "").lower() else provider
+    for env_name in _PROVIDER_ENV_VARS.get(key_bucket, ()):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            return env_name, val
+    return "", ""
+
+
+def _prompt_optional_api_key(label: str, saved_key: str, env_name: str) -> str:
+    """Prompt for an API key, reusing saved_key or env var when user presses Enter."""
+    if saved_key:
+        hint = f"****{saved_key[-4:]}" if len(saved_key) >= 4 else "****"
+        entered = getpass.getpass(f"API Key for {label} (hidden, Enter to keep {hint}): ").strip()
+        return entered or saved_key
+    if env_name:
+        entered = getpass.getpass(f"API Key for {label} (hidden, Enter to use ${env_name}): ").strip()
+        return entered
+    entered = getpass.getpass(f"API Key for {label} (hidden): ").strip()
+    if entered:
+        return entered
+    _print(f"  ! API key is required for {label} (no previously saved key found).", style="yellow")
+    return getpass.getpass(f"API Key for {label} (hidden): ").strip()
+
+
 def configure_model_interactive(profile_name: str = "default") -> LLMProfile:
-    """Interactive wizard to set provider, model ID, API key, or Ollama base URL."""
+    """Interactive wizard to set provider, model ID, API key (optional if already saved), or Ollama URL."""
+    existing = get_profile(profile_name)
+    existing_coder = existing.roles.get("CODER") if existing else None
+
+    default_prov_idx = 1
+    if existing_coder:
+        if existing_coder.provider in ("ollama", "ollama_chat") and "ollama.com" in (existing_coder.api_base or "").lower():
+            default_prov_idx = _PROVIDERS.index("ollama_cloud") + 1
+        elif existing_coder.provider in _PROVIDERS:
+            default_prov_idx = _PROVIDERS.index(existing_coder.provider) + 1
+
     _print("\n=== Hyper Agent — Configure LLM Provider ===", style="bold cyan")
     for i, p in enumerate(_PROVIDERS, 1):
         if p == "ollama_chat":
@@ -249,7 +302,7 @@ def configure_model_interactive(profile_name: str = "default") -> LLMProfile:
             label = p
         print(f"  {i}. {label}")
 
-    choice = input(f"Select provider [1-{len(_PROVIDERS)}, default=1]: ").strip() or "1"
+    choice = input(f"Select provider [1-{len(_PROVIDERS)}, default={default_prov_idx}]: ").strip() or str(default_prov_idx)
     if choice.isdigit() and 1 <= int(choice) <= len(_PROVIDERS):
         provider = _PROVIDERS[int(choice) - 1]
     else:
@@ -259,31 +312,50 @@ def configure_model_interactive(profile_name: str = "default") -> LLMProfile:
     api_key = ""
     model = ""
     models: list[str] = []
+    same_provider_coder = ""
+    if existing_coder:
+        if provider == "ollama_cloud" and "ollama.com" in (existing_coder.api_base or "").lower():
+            same_provider_coder = existing_coder.model
+        elif provider == existing_coder.provider and "ollama.com" not in (existing_coder.api_base or "").lower():
+            same_provider_coder = existing_coder.model
 
     if provider in ("ollama", "ollama_chat"):
         provider = "ollama_chat"
-        api_base = input("Ollama Base URL [http://localhost:11434]: ").strip() or "http://localhost:11434"
+        default_base = (
+            existing_coder.api_base
+            if existing_coder and existing_coder.provider in ("ollama", "ollama_chat") and existing_coder.api_base and "ollama.com" not in existing_coder.api_base.lower()
+            else "http://localhost:11434"
+        )
+        api_base = input(f"Ollama Base URL [{default_base}]: ").strip() or default_base
         models = _fetch_ollama_models(api_base)
         if models:
             _print("\nInstalled Ollama models:", style="bold")
             for i, m in enumerate(models, 1):
                 print(f"  {i}. {m}")
-            m_choice = input("Select Coding (CODER) model [number or name, default=1]: ").strip() or "1"
+            default_m = str(models.index(same_provider_coder) + 1) if same_provider_coder in models else "1"
+            m_choice = input(f"Select Coding (CODER) model [number or name, default={default_m}]: ").strip() or default_m
             if m_choice.isdigit() and 1 <= int(m_choice) <= len(models):
                 model = models[int(m_choice) - 1]
             else:
                 model = m_choice
         else:
             _print(f"(Could not list models from {api_base}; enter model name manually)", style="yellow")
-            model = input("Coding (CODER) Model ID (e.g. qwen2.5-coder:latest): ").strip()
+            hint = f" [Enter={same_provider_coder}]" if same_provider_coder else " (e.g. qwen2.5-coder:latest)"
+            model = input(f"Coding (CODER) Model ID{hint}: ").strip() or same_provider_coder
     elif provider == "ollama_cloud":
         provider = "ollama_chat"
         api_base = "https://ollama.com"
-        model = input("Coding (CODER) Model ID for ollama_cloud (e.g. qwen3-coder:480b-cloud): ").strip()
-        api_key = getpass.getpass("API Key for ollama_cloud (hidden): ").strip()
+        hint = f" [Enter={same_provider_coder}]" if same_provider_coder else " (e.g. qwen3-coder:480b-cloud)"
+        model = input(f"Coding (CODER) Model ID for ollama_cloud{hint}: ").strip() or same_provider_coder
+        saved_key = _resolve_saved_api_key(existing, provider, api_base)
+        env_name, _ = _matching_env_key(provider, api_base)
+        api_key = _prompt_optional_api_key("ollama_cloud", saved_key, env_name)
     else:
-        model = input(f"Coding (CODER) Model ID for {provider} (e.g. gpt-4.1, gemini-2.5-pro): ").strip()
-        api_key = getpass.getpass(f"API Key for {provider} (hidden): ").strip()
+        hint = f" [Enter={same_provider_coder}]" if same_provider_coder else " (e.g. gpt-4.1, gemini-2.5-pro)"
+        model = input(f"Coding (CODER) Model ID for {provider}{hint}: ").strip() or same_provider_coder
+        saved_key = _resolve_saved_api_key(existing, provider, api_base)
+        env_name, _ = _matching_env_key(provider, api_base)
+        api_key = _prompt_optional_api_key(provider, saved_key, env_name)
 
     role_cfg = RoleConfig(provider=provider, model=model, api_key=api_key, api_base=api_base)
     roles: dict[str, RoleConfig] = {"ARCHITECT": role_cfg, "CODER": role_cfg, "SELF_CORRECT": role_cfg}
@@ -301,16 +373,23 @@ def configure_model_interactive(profile_name: str = "default") -> LLMProfile:
     roles["ARCHITECT"] = RoleConfig(provider=provider, model=arch_model, api_key=api_key, api_base=api_base)
     roles["SELF_CORRECT"] = RoleConfig(provider=provider, model=ver_model, api_key=api_key, api_base=api_base)
 
-    vis_raw = input("Vision (VISION) model [number or ID, Enter=auto]: ").strip()
-    if vis_raw and vis_raw.lower() != "auto":
+    existing_vis = existing.roles.get("VISION") if existing else None
+    vis_prompt_default = existing_vis.model if existing_vis else "auto"
+    vis_raw = input(f"Vision (VISION) model [number, ID, 'auto', Enter={vis_prompt_default}]: ").strip()
+    if not vis_raw and existing_vis is not None:
+        roles["VISION"] = existing_vis
+    elif vis_raw and vis_raw.lower() != "auto":
         vis_model = _resolve_pick(vis_raw, "")
         if vis_model:
             roles["VISION"] = RoleConfig(provider=provider, model=vis_model, api_key=api_key, api_base=api_base)
 
+    merged_keys = dict(existing.provider_keys) if existing else {}
     profile = LLMProfile(
         profile=profile_name,
         roles=roles,
-        budget=BudgetConfig(),
+        provider_keys=merged_keys,
+        budget=existing.budget if existing else BudgetConfig(),
+        created_at=existing.created_at if existing else "",
     )
     saved = save_profile(profile)
     vis_summary = roles["VISION"].litellm_model() if "VISION" in roles else "auto"
@@ -379,7 +458,7 @@ def _print_banner(
             if show_details:
                 parts.append(Text.from_markup(f"\n[bold green]● ready[/bold green]  [bold white on #1f6feb] v{__version__} [/bold white on #1f6feb]\n"))
                 parts.append(grid)
-                parts.append(Text.from_markup("\n[dim white]Tips: Shift+Enter / Alt+Enter / Ctrl+J newline · @file: attach · Alt+V or /paste screenshot · /help[/dim white]"))
+                parts.append(Text.from_markup("\n[dim white]Tips: Shift+Enter / Alt+Enter / \\+Enter newline · @file: attach · Alt+V / Ctrl+V paste · /help[/dim white]"))
             return Panel(
                 Group(*parts),
                 title=f"[bold cyan]Hyper Agent[/bold cyan] [bold green]v{__version__}[/bold green] [white]· {ws_name}[/white]",
@@ -414,7 +493,7 @@ def _print_help() -> None:
         table.add_column("Description", style="dim")
         cmds = [
             ("/init", "Generate HYPERAGENT.md project context file"),
-            ("/model", "Configure provider, model, API key, or Ollama base URL"),
+            ("/model [model_id]", "Configure provider/model, or quick-switch model keeping API key"),
             ("/vision", "Configure optional vision helper model for images (default: auto)"),
             ("/mode [ask|plan|edit|agent]", "Show or switch agent mode"),
             ("/policy [safe|auto_edit|full_auto]", "Show or switch approval policy"),
@@ -429,7 +508,7 @@ def _print_help() -> None:
             ("/undo [last]", "Discard all uncommitted changes, or revert last turn"),
             ("/copy", "Copy the last assistant reply to clipboard"),
             ("/paste", "Attach copied screenshot/image from clipboard (or press Alt+V)"),
-            ("Shift+Enter", "Insert a new line inside the prompt (also Alt+Enter or Ctrl+J)"),
+            ("Shift+Enter / \\+Enter", "Insert a new line (also Alt+Enter or Ctrl+J)"),
             ("/doctor", "Check Git, ripgrep, Docker, and LLM profile health"),
             ("/version", "Show current Hyper Agent version"),
             ("/clear", "Start a fresh conversation session"),
@@ -2066,14 +2145,20 @@ def _render_sessions_list(sessions: list[dict], current_session_id: str = "") ->
 
 
 _NEWLINE_ESCAPE_SEQUENCES = (
-    "\x1b[27;2;13~",  # xterm modifyOtherKeys: Shift+Enter
-    "\x1b[27;3;13~",  # xterm modifyOtherKeys: Alt+Enter
-    "\x1b[27;5;13~",  # xterm modifyOtherKeys: Ctrl+Enter
-    "\x1b[27;6;13~",  # xterm modifyOtherKeys: Ctrl+Shift+Enter
-    "\x1b[13;2u",     # CSI-u / Kitty / WezTerm / Alacritty / VS Code: Shift+Enter
-    "\x1b[13;3u",     # CSI-u: Alt+Enter
-    "\x1b[13;5u",     # CSI-u: Ctrl+Enter
-    "\x1b[13;6u",     # CSI-u: Ctrl+Shift+Enter
+    "\x1b[27;2;13~",    # xterm modifyOtherKeys: Shift+Enter
+    "\x1b[27;3;13~",    # xterm modifyOtherKeys: Alt+Enter
+    "\x1b[27;5;13~",    # xterm modifyOtherKeys: Ctrl+Enter
+    "\x1b[27;6;13~",    # xterm modifyOtherKeys: Ctrl+Shift+Enter
+    "\x1b[13;2u",       # CSI-u / Kitty / WezTerm / Alacritty / VS Code: Shift+Enter
+    "\x1b[13;3u",       # CSI-u: Alt+Enter
+    "\x1b[13;4u",       # CSI-u: Shift+Alt+Enter
+    "\x1b[13;5u",       # CSI-u: Ctrl+Enter
+    "\x1b[13;6u",       # CSI-u: Ctrl+Shift+Enter
+    "\x1b[13;7u",       # CSI-u: Ctrl+Alt+Enter
+    "\x1b[13;8u",       # CSI-u: Ctrl+Shift+Alt+Enter
+    "\x1b[57414;2u",    # CSI-u Keypad Shift+Enter
+    "\x1b[57414;3u",    # CSI-u Keypad Alt+Enter
+    "\x1b[57414;5u",    # CSI-u Keypad Ctrl+Enter
 )
 
 
@@ -2086,7 +2171,7 @@ _ALT_V_ESCAPE_SEQUENCES = (
 
 
 def _register_multiline_newline_keys() -> None:
-    """Teach prompt_toolkit's VT100 parser to decode Shift+Enter/Ctrl+Enter and Alt+V sequences."""
+    """Teach prompt_toolkit's VT100 parser to decode CSI-u (Kitty) and modifyOtherKeys sequences."""
     try:
         from prompt_toolkit.input import ansi_escape_sequences as _aes
         from prompt_toolkit.input import vt100_parser as _vp
@@ -2096,6 +2181,24 @@ def _register_multiline_newline_keys() -> None:
             _aes.ANSI_SEQUENCES[seq] = Keys.ControlJ
         for seq in _ALT_V_ESCAPE_SEQUENCES:
             _aes.ANSI_SEQUENCES[seq] = Keys.F20
+
+        # Map standard CSI-u control/navigation keys so Kitty protocol (\x1b[>1u) never breaks editing
+        _aes.ANSI_SEQUENCES["\x1b[27u"] = Keys.Escape
+        _aes.ANSI_SEQUENCES["\x1b[13u"] = Keys.ControlM
+        _aes.ANSI_SEQUENCES["\x1b[57414u"] = Keys.ControlM
+        _aes.ANSI_SEQUENCES["\x1b[9u"] = Keys.ControlI
+        _aes.ANSI_SEQUENCES["\x1b[9;2u"] = Keys.BackTab
+        _aes.ANSI_SEQUENCES["\x1b[127u"] = Keys.ControlH
+        _aes.ANSI_SEQUENCES["\x1b[127;5u"] = (Keys.Escape, Keys.ControlH)
+
+        for code in range(97, 123):  # 'a'..'z'
+            ch = chr(code)
+            ctrl_key = getattr(Keys, f"Control{ch.upper()}", None)
+            if ctrl_key is not None:
+                _aes.ANSI_SEQUENCES[f"\x1b[{code};5u"] = ctrl_key
+            if code != 118:  # Alt+v is handled above via Keys.F20
+                _aes.ANSI_SEQUENCES[f"\x1b[{code};3u"] = (Keys.Escape, ch)
+
         if hasattr(_vp, "_IS_PREFIX_OF_LONGER_MATCH_CACHE"):
             _vp._IS_PREFIX_OF_LONGER_MATCH_CACHE.clear()
     except Exception:
@@ -2103,7 +2206,7 @@ def _register_multiline_newline_keys() -> None:
 
 
 def _build_prompt_key_bindings(on_paste_image=None, on_paste_text=None, on_paste_fallback=None):
-    """Build REPL prompt KeyBindings where Enter submits and Shift+Enter/Alt+Enter/Ctrl+J insert newlines."""
+    """Build REPL prompt KeyBindings where Enter submits and Shift+Enter/Alt+Enter/Ctrl+J/\\+Enter insert newlines."""
     from prompt_toolkit.filters import in_paste_mode
     from prompt_toolkit.keys import Keys
 
@@ -2111,10 +2214,16 @@ def _build_prompt_key_bindings(on_paste_image=None, on_paste_text=None, on_paste
 
     @kb.add("c-m")
     def _on_enter(event) -> None:
+        buf = event.current_buffer
         if in_paste_mode():
-            event.current_buffer.insert_text("\n")
-        else:
-            event.current_buffer.validate_and_handle()
+            buf.insert_text("\n")
+            return
+        before = buf.document.text_before_cursor
+        if before.endswith("\\") and not before.endswith("\\\\"):
+            buf.delete_before_cursor(1)
+            buf.newline(copy_margin=False)
+            return
+        buf.validate_and_handle()
 
     @kb.add("c-j")
     @kb.add("escape", "c-m")
@@ -2157,11 +2266,11 @@ def _build_prompt_key_bindings(on_paste_image=None, on_paste_text=None, on_paste
 
 @contextmanager
 def _modify_other_keys_mode():
-    """Temporarily ask compatible terminals to report Shift+Enter distinctly (modifyOtherKeys=1)."""
+    """Enable modifyOtherKeys=2 and Kitty keyboard protocol level 1 while prompting on TTY."""
     enabled = False
     try:
         if sys.stdin.isatty() and sys.stdout.isatty():
-            sys.stdout.write("\x1b[>4;1m")
+            sys.stdout.write("\x1b[>4;2m\x1b[>1u")
             sys.stdout.flush()
             enabled = True
     except Exception:
@@ -2171,7 +2280,7 @@ def _modify_other_keys_mode():
     finally:
         if enabled:
             try:
-                sys.stdout.write("\x1b[>4;0m")
+                sys.stdout.write("\x1b[<u\x1b[>4;0m")
                 sys.stdout.flush()
             except Exception:
                 pass
@@ -2203,17 +2312,21 @@ def _run_cli() -> None:
     try:
         if args.provider and args.model:
             provider = "ollama_chat" if args.provider == "ollama" else args.provider
+            existing_cli = get_profile(profile_name)
+            resolved_key = args.api_key or _resolve_saved_api_key(existing_cli, provider, args.base_url)
             role_cfg = RoleConfig(
                 provider=provider,
                 model=args.model,
-                api_key=args.api_key,
+                api_key=resolved_key,
                 api_base=args.base_url,
             )
             save_profile(
                 LLMProfile(
                     profile=profile_name,
                     roles={"ARCHITECT": role_cfg, "CODER": role_cfg, "SELF_CORRECT": role_cfg},
-                    budget=BudgetConfig(),
+                    provider_keys=dict(existing_cli.provider_keys) if existing_cli else {},
+                    budget=existing_cli.budget if existing_cli else BudgetConfig(),
+                    created_at=existing_cli.created_at if existing_cli else "",
                 )
             )
         elif args.setup:
@@ -2394,6 +2507,19 @@ def _run_cli() -> None:
                 continue
             if cmd == "/model":
                 try:
+                    if cmd_arg:
+                        cur_prof = get_profile(profile_name)
+                        if cur_prof and "CODER" in cur_prof.roles:
+                            updated_roles = {
+                                r_name: rc.model_copy(update={"model": cmd_arg})
+                                if r_name in ("ARCHITECT", "CODER", "SELF_CORRECT")
+                                else rc
+                                for r_name, rc in cur_prof.roles.items()
+                            }
+                            prof = save_profile(cur_prof.model_copy(update={"roles": updated_roles}))
+                            active_model = prof.roles["CODER"].litellm_model()
+                            _print(f"Switched model (kept saved key): {active_model}\n", style="green")
+                            continue
                     prof = configure_model_interactive(profile_name)
                     active_model = prof.roles["CODER"].litellm_model()
                     _print(f"Active model: {active_model}\n", style="green")
@@ -2442,7 +2568,13 @@ def _run_cli() -> None:
                         v_prov = input("Vision provider (e.g. gemini, openai, ollama_chat): ").strip() or "ollama_chat"
                         v_mod = input("Vision model ID: ").strip()
                         v_base = input("Base URL (optional, Enter to skip): ").strip()
-                        v_key = "" if v_prov in ("ollama", "ollama_chat") else getpass.getpass("API Key (hidden, Enter if none): ").strip()
+                        v_saved_key = _resolve_saved_api_key(cur_prof, "ollama_chat" if v_prov == "ollama" else v_prov, v_base)
+                        v_env_name, _ = _matching_env_key(v_prov, v_base)
+                        v_key = (
+                            ""
+                            if v_prov in ("ollama", "ollama_chat") and "ollama.com" not in v_base.lower()
+                            else _prompt_optional_api_key(v_prov, v_saved_key, v_env_name)
+                        )
                         if v_mod:
                             cur_prof.roles["VISION"] = RoleConfig(
                                 provider="ollama_chat" if v_prov == "ollama" else v_prov,

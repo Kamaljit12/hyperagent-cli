@@ -109,7 +109,7 @@ _TRANSIENT_MARKERS = (
 
 
 _COOLDOWN_SECONDS = 60.0
-_PROVIDER_COOLDOWNS: dict[tuple[str, str], float] = {}
+_PROVIDER_COOLDOWNS: dict[tuple[str, str, str], float] = {}
 
 
 def _is_transient_error(exc: Exception) -> bool:
@@ -117,8 +117,9 @@ def _is_transient_error(exc: Exception) -> bool:
     return any(marker in msg for marker in _TRANSIENT_MARKERS)
 
 
-def _cooldown_key(role_cfg: RoleConfig) -> tuple[str, str]:
-    return (role_cfg.litellm_model(), role_cfg.api_base or "")
+def _cooldown_key(role_cfg: RoleConfig) -> tuple[str, str, str]:
+    key_tail = (role_cfg.api_key or "")[-6:]
+    return (role_cfg.litellm_model(), role_cfg.api_base or "", key_tail)
 
 
 def _in_cooldown(role_cfg: RoleConfig) -> bool:

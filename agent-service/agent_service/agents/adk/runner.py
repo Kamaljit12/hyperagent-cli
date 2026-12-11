@@ -387,7 +387,7 @@ async def _run_adk_turn_async(
 
         if session is None:
             budget = _ide_graph._resolve_budget(llm_profile)
-            budget.refresh_turn_timer(min_wallclock_seconds=86400)
+            budget.begin_new_turn(min_wallclock_seconds=86400)
             custom_title = _PENDING_TITLES.pop(session_id, None)
             initial_state: dict[str, Any] = {
                 "session_id": session_id,
@@ -431,8 +431,9 @@ async def _run_adk_turn_async(
                 except Exception as exc:
                     log.warning("[adk:%s] Auto-compact skipped: %s", session_id, exc)
             raw_budget = prev_state.get("budget")
-            budget = RunBudget.model_validate(raw_budget) if isinstance(raw_budget, dict) else _ide_graph._resolve_budget(llm_profile)
-            budget.refresh_turn_timer(min_wallclock_seconds=86400)
+            fresh_budget = _ide_graph._resolve_budget(llm_profile)
+            budget = RunBudget.model_validate(raw_budget) if isinstance(raw_budget, dict) else fresh_budget
+            budget.begin_new_turn(fresh_limits=fresh_budget, min_wallclock_seconds=86400)
             session_started_at = prev_state.get("session_started_at") or getattr(session, "last_update_time", None) or time.time()
             existing_title = str(prev_state.get("title") or "").strip()
             ws_name = Path(workspace_path).name
