@@ -1185,7 +1185,10 @@ class _StreamDisplay:
             else:
                 plain_prefix = f"[{agent_name}] " if agent_prefix else ""
                 print(f"  {plain_prefix}● {label}({summary})")
-            self._start_status(f"Running {label}...")
+            # Do not spin Rich live status over sudo commands that may prompt for TTY password
+            raw_cmd = str(args.get("command", "")) if name == "run_command" else ""
+            if not (name == "run_command" and any(k in raw_cmd for k in ("sudo", "doas", "pkexec"))):
+                self._start_status(f"Running {label}...")
         elif etype == "tool_end":
             self._stop_status()
             if ev.get("modified"):

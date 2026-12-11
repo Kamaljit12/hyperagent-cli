@@ -133,17 +133,31 @@ def run_all(
 
 
 def _safe_env() -> dict:
-    """Return a minimal environment (inherits PATH, strips secrets)."""
+    """Return a minimal environment (inherits PATH + user SDK dirs, strips secrets)."""
     env = dict(os.environ)
     for key in list(env.keys()):
         if any(word in key.upper() for word in ("SECRET", "TOKEN", "PASSWORD", "KEY", "CREDENTIAL")):
             env.pop(key)
+    cur_path = env.get("PATH", "")
+    parts = [p for p in cur_path.split(os.pathsep) if p]
+    home = Path.home()
+    for extra in (
+        home / ".local" / "bin",
+        home / "flutter" / "bin",
+        home / "development" / "flutter" / "bin",
+        home / ".pub-cache" / "bin",
+    ):
+        s_extra = str(extra)
+        if extra.is_dir() and s_extra not in parts:
+            parts.insert(0, s_extra)
+    if parts:
+        env["PATH"] = os.pathsep.join(parts)
     return env
 
 
-def _kill_process_tree(proc: subprocess.Popen) -> None:
-    """Terminate/kill a subprocess and its process group cleanly."""
-    if os.name != "nt":
+def _kill_process_tree(proc: subprocess.Popen, *, new_session: bool = True) -> None:
+    """Terminate/kill a subprocess (and its process group when isolated) cleanly."""
+    if new_session and os.name != "nt":
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             return
@@ -160,8 +174,10 @@ def _run_isolated_subprocess(
     cwd: Path,
     timeout: int,
     env: dict | None = None,
+    *,
+    new_session: bool = True,
 ) -> tuple[int, str, str]:
-    """Run a command with stdin detached and process-group kill on timeout."""
+    """Run a command with stdin detached and strict timeout cleanup."""
     try:
         proc = subprocess.Popen(
             args,
@@ -171,7 +187,7 @@ def _run_isolated_subprocess(
             stderr=subprocess.PIPE,
             text=True,
             env=env if env is not None else _safe_env(),
-            start_new_session=(os.name != "nt"),
+            start_new_session=(new_session and os.name != "nt"),
         )
     except FileNotFoundError as exc:
         return 127, "", f"Command not found: {exc}"
@@ -180,7 +196,7 @@ def _run_isolated_subprocess(
         stdout, stderr = proc.communicate(timeout=timeout)
         return proc.returncode, stdout or "", stderr or ""
     except subprocess.TimeoutExpired:
-        _kill_process_tree(proc)
+        _kill_process_tree(proc, new_session=new_session)
         try:
             proc.communicate(timeout=2)
         except Exception:

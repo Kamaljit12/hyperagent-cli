@@ -384,6 +384,7 @@ IDE_TOOL_SCHEMAS: list[dict] = [
                 "properties": {
                     "command": {"type": "string"},
                     "background": {"type": "boolean", "default": False},
+                    "timeout": {"type": "integer", "default": 120, "description": "Optional timeout in seconds (5-600)."},
                 },
                 "required": ["command"],
             },
@@ -466,8 +467,32 @@ def _resolve_target_path(workspace_path: str, raw_path: str, allow_outside: bool
     return safe_repo_path(workspace_path, raw_path)
 
 
+_EXTERNAL_CMD_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:^|[;&|]\s*)(?:sudo|doas|pkexec)\b"), "system command (privileged)"),
+    (re.compile(r"(?:^|[;&|]\s*)(?:apt|apt-get|aptitude|dpkg|snap|flatpak|dnf|yum|zypper|pacman|apk|brew)\s+(?:install|remove|purge|upgrade|update|add)\b"), "system package install"),
+    (re.compile(r"\b(?:npm|pnpm)\s+(?:install|i|add|uninstall|remove)\b[^;&|\n]*\s(?:-g|--global)\b|\byarn\s+global\b"), "global Node package install"),
+    (re.compile(r"\b(?:pip|pip3)\s+install\b[^;&|\n]*--(?:break-system-packages|user)\b|\b(?:pipx|uv\s+tool)\s+install\b"), "global/user Python package install"),
+    (re.compile(r"\b(?:rustup|sdk|nvm|fnm)\s+install\b|(?:curl|wget)\b[^|\n]*\|\s*(?:ba|z)?sh\b"), "system/user toolchain installer"),
+    (re.compile(r"(?:>|>>|\b(?:mkdir|cp|mv|rm|tar|unzip|tee|ln|chmod|chown)\b)[^;&|\n]*\s(?:~\/|\/(?:usr|opt|etc|var\/lib|var\/cache|snap|bin|sbin)(?:\/|\b))"), "modifies paths outside workspace"),
+)
+
+
+def detect_external_command_scope(command: str) -> str | None:
+    """Return a short scope description if command installs globally or touches system/external paths."""
+    cmd = (command or "").strip()
+    if not cmd:
+        return None
+    for pattern, label in _EXTERNAL_CMD_PATTERNS:
+        if pattern.search(cmd):
+            return label
+    return None
+
+
 def is_outside_workspace(workspace_path: str, tool_name: str, args: dict) -> str | None:
-    """Return the first resolved path outside workspace_path across tool path args, else None."""
+    """Return external scope/path if tool_name accesses outside workspace_path or runs a system install."""
+    if tool_name == "run_command" and args:
+        return detect_external_command_scope(str(args.get("command", "")))
+
     root = Path(workspace_path).resolve()
     candidates: list[str] = []
     for key in ("file_path", "sub_path", "dir_path", "source_path", "dest_path"):
@@ -586,6 +611,9 @@ def requires_approval(
     allow_external_paths: bool = False,
 ) -> bool:
     """Return True if executing tool_name requires user confirmation under policy."""
+    if tool_name == "run_command" and args:
+        if detect_external_command_scope(str(args.get("command", ""))) is not None:
+            return True
     if allow_external_paths and workspace_path and args:
         if is_outside_workspace(workspace_path, tool_name, args) is not None:
             return True
@@ -1024,7 +1052,11 @@ def execute_ide_tool(
                 from ...sandbox import exec_command
                 res = exec_command(session_id, args["command"])
             else:
-                res = run_command(workspace_path, args["command"])
+                res = run_command(
+                    workspace_path,
+                    args["command"],
+                    timeout=int(args.get("timeout", 120) or 120),
+                )
             return json.dumps(res.to_dict()), changed_files
 
         if tool_name == "stop_background_command":

@@ -12,6 +12,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -353,6 +354,40 @@ def _parse_command_args(command: str) -> list[str]:
     return shlex.split(command)
 
 
+_SUDO_CMD_RE = re.compile(r"(?:^|[;&|]\s*)(?:sudo|doas)\b")
+
+
+def _needs_interactive_sudo(command: str) -> bool:
+    if os.name == "nt":
+        return False
+    if not _SUDO_CMD_RE.search(command):
+        return False
+    return "sudo -n" not in command
+
+
+def _authorize_sudo_on_tty() -> bool:
+    """Warm sudo timestamp on the user's live TTY so approved sudo commands can run captured."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    try:
+        cached = subprocess.run(
+            ["sudo", "-n", "true"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=3,
+        )
+        if cached.returncode == 0:
+            return True
+    except Exception:
+        pass
+    try:
+        print("  System install requires sudo authentication:", flush=True)
+        res = subprocess.run(["sudo", "-v"], timeout=90)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def run_command(
     repo_path: str | Path,
     command: str,
@@ -365,8 +400,18 @@ def run_command(
     if not command.strip():
         raise ValueError("Command must not be empty")
 
+    effective_timeout = max(5, min(int(timeout or 120), 600))
     args = _parse_command_args(command)
-    exit_code, stdout, stderr = _run_isolated_subprocess(args, root, timeout, _safe_env())
+    use_tty_sudo = _needs_interactive_sudo(command)
+    if use_tty_sudo:
+        _authorize_sudo_on_tty()
+    exit_code, stdout, stderr = _run_isolated_subprocess(
+        args,
+        root,
+        effective_timeout,
+        _safe_env(),
+        new_session=not use_tty_sudo,
+    )
     return CommandResult(
         command=command,
         exit_code=exit_code,

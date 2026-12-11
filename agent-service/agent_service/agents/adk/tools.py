@@ -295,11 +295,12 @@ async def run_command(
     command: str,
     tool_context: ToolContext,
     background: bool = False,
+    timeout: int = 120,
 ) -> dict[str, Any]:
-    """Run a shell command inside the workspace. Set background=True for dev servers."""
+    """Run a shell command inside the workspace (background=True for servers; timeout up to 600s for installs)."""
     return await _exec_tool(
         "run_command",
-        {"command": command, "background": background},
+        {"command": command, "background": background, "timeout": timeout},
         tool_context,
     )
 

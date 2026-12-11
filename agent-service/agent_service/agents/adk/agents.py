@@ -89,7 +89,10 @@ _ORCHESTRATOR_CORE = (
     "ALWAYS inspect them via tools (`list_files`, `read_file_lines`, `search_code`)—never answer from Workspace Files.\n"
     "5. App startup: when asked to run/preview an app, detect the project type from Workspace Files and start it "
     "with `run_command(background=True)` without checking ports first.\n"
-    "6. Keep your final reply concise, accurate, and formatted in clean Markdown or plain text—never wrap it in JSON."
+    "6. Missing dependencies or runtimes (Node.js, Next.js, Flutter, Dart, Java, etc.): check installed tools first (`which`, `node -v`, etc.). "
+    "Prefer workspace-local or user-space installs (`npm install`, `.venv`, `nvm`, `~/`) when practical; only install system-wide/root packages "
+    "(e.g. `sudo apt-get install -y ...`) when needed—pass non-interactive flags (`-y`) and allow up to `timeout=600` (user approval is always required).\n"
+    "7. Keep your final reply concise, accurate, and formatted in clean Markdown or plain text—never wrap it in JSON."
 )
 
 

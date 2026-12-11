@@ -97,7 +97,7 @@ def before_tool_callback(
         if confirmation is None:
             outside = (
                 is_outside_workspace(workspace_path, tool.name, args)
-                if allow_external and workspace_path
+                if (allow_external or tool.name == "run_command") and workspace_path
                 else None
             )
             item: dict[str, Any] = {
